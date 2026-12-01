@@ -80,12 +80,15 @@
 // Testo: K = PBKDF2-SHA-256(frase normalizzata, SALE, 2.000.000), AES-256-GCM; uscita base64 di nonce | cifrato | tag;
 // testo in chiaro allungato con spazi a un multiplo di 1 KiB.
 // File: id casuale di 16 byte, poi blocchi da 1 MiB: nonce | cifrato | tag, con dati aggiuntivi id | indice | ultimo.
+// Il testo in chiaro a blocchi è: "NCN1" | lunghezza del nome (2 byte) | nome originale UTF-8 (al massimo 255 byte) |
+// contenuto (01/12). Un file senza questa testata è del formato precedente: nome sconosciuto.
 const NC = (() => {
   const SALT = hexToBytes('6612da0cd7f101fc01ecd60a5b629db0');
   const ITERATIONS = 2000000;
   const PAD = 1024;
   const CHUNK = 1048576;
   const NONCE = 12, TAG = 16, FILE_ID = 16;
+  const NAME_MAGIC = [0x4E, 0x43, 0x4E, 0x31], NAME_MAX = 255;
   const subtle = globalThis.crypto.subtle;
   const utf8 = new TextEncoder();
   const V_LINE = /^v=(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})Z?[ \t]*$/m;
@@ -191,13 +194,41 @@ const NC = (() => {
     a[FILE_ID + 4] = last ? 1 : 0;
     return a;
   }
-  // read(inizio, fine) -> Uint8Array; restituisce i pezzi del file cifrato.
-  async function encryptFile(key, size, read, progress) {
+  // Testata con il nome originale, tagliato a 255 byte senza spezzare un carattere.
+  function nameHeader(name) {
+    const cps = Array.from(name || '');
+    let n = utf8.encode(cps.join(''));
+    while (n.length > NAME_MAX) { cps.pop(); n = utf8.encode(cps.join('')); }
+    const h = new Uint8Array(6 + n.length);
+    h.set(NAME_MAGIC); h[4] = n.length >> 8; h[5] = n.length & 255; h.set(n, 6);
+    return h;
+  }
+  // Separa la testata dal primo blocco decifrato: { name, data }; name null per il formato precedente.
+  function splitName(pt) {
+    if (pt.length < 6 || NAME_MAGIC.some((b, i) => pt[i] !== b)) return { name: null, data: pt };
+    const l = (pt[4] << 8) | pt[5];
+    if (6 + l > pt.length) throw new NcError('formato');
+    let name;
+    try { name = new TextDecoder('utf-8', { fatal: true }).decode(pt.subarray(6, 6 + l)); } catch (e) { throw new NcError('formato'); }
+    return { name, data: pt.subarray(6 + l) };
+  }
+
+  // read(inizio, fine) -> Uint8Array; restituisce i pezzi del file cifrato. name null: formato precedente (solo prove).
+  async function encryptFile(key, size, read, progress, name) {
+    const head = name === null ? new Uint8Array(0) : nameHeader(name);
+    const total = head.length + size;
+    const readAll = async (a, b) => {
+      if (a >= head.length) return read(a - head.length, b - head.length);
+      const out = new Uint8Array(b - a);
+      out.set(head.subarray(a, Math.min(b, head.length)));
+      if (b > head.length) out.set(await read(0, b - head.length), head.length - a);
+      return out;
+    };
     const fileId = random(FILE_ID);
     const parts = [fileId];
-    const n = Math.max(1, Math.ceil(size / CHUNK));
+    const n = Math.max(1, Math.ceil(total / CHUNK));
     for (let i = 0; i < n; i++) {
-      const pt = await read(i * CHUNK, Math.min(size, (i + 1) * CHUNK));
+      const pt = await readAll(i * CHUNK, Math.min(total, (i + 1) * CHUNK));
       const iv = random(NONCE);
       const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: fileAad(fileId, i, i === n - 1) }, key, pt);
       parts.push(iv, new Uint8Array(ct));
@@ -205,12 +236,14 @@ const NC = (() => {
     }
     return parts;
   }
+  // Restituisce { parts, name }: i pezzi del file in chiaro e il nome originale (null per il formato precedente).
   async function decryptFile(key, size, read, progress) {
     const block = NONCE + CHUNK + TAG;
     if (size < FILE_ID + NONCE + TAG) throw new NcError('formato');
     const fileId = new Uint8Array(await read(0, FILE_ID));
     const n = Math.ceil((size - FILE_ID) / block);
     const parts = [];
+    let name = null;
     let pos = FILE_ID;
     for (let i = 0; pos < size; i++) {
       const end = Math.min(size, pos + block);
@@ -220,11 +253,13 @@ const NC = (() => {
       try {
         pt = await subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, NONCE), additionalData: fileAad(fileId, i, end === size) }, key, b.subarray(NONCE));
       } catch (e) { throw new NcError(i === 0 ? 'chiave' : 'alterato'); }
-      parts.push(new Uint8Array(pt));
+      let data = new Uint8Array(pt);
+      if (i === 0) ({ name, data } = splitName(data));
+      parts.push(data);
       pos = end;
       if (progress) progress(i + 1, n);
     }
-    return parts;
+    return { parts, name };
   }
   async function sha256Hex(data) {
     return bytesToHex(new Uint8Array(await subtle.digest('SHA-256', data)));
@@ -374,6 +409,12 @@ const NC = (() => {
   }));
 
   // --- File ---
+  // Nome letto dal file decifrato: niente cartelle né caratteri non ammessi nei nomi dei file.
+  function safeName(n) {
+    if (!n) return null;
+    const s = n.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 150);
+    return s || null;
+  }
   function save(parts, name) {
     const blob = new Blob(parts, { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
@@ -391,16 +432,20 @@ const NC = (() => {
     const read = async (a, b) => new Uint8Array(await f.slice(a, b).arrayBuffer());
     const progress = (i, n) => say((encrypting ? 'Cifratura' : 'Decifrazione') + ': blocco ' + i + ' di ' + n);
     const t0 = performance.now();
-    const parts = encrypting ? await NC.encryptFile(key, f.size, read, progress) : await NC.decryptFile(key, f.size, read, progress);
+    // cifrando, il nome originale va nella parte cifrata; decifrando torna quello (01/12)
+    const res = encrypting ? { parts: await NC.encryptFile(key, f.size, read, progress, f.name) }
+      : await NC.decryptFile(key, f.size, read, progress);
     const pms = performance.now() - t0;
     if (!encrypting) verified = norm;
+    const original = encrypting ? null : safeName(res.name);
     const name = encrypting ? NC.bytesToHex(crypto.getRandomValues(new Uint8Array(6))) + '.bin'
-      : f.name.replace(/\.bin$/i, '') + '.apk';
-    const blob = save(parts, name);
+      : original || f.name.replace(/\.bin$/i, '') + '.apk';     // formato precedente senza nome: come prima
+    const blob = save(res.parts, name);
     say('Elaborazione…');
     const shaIn = await NC.sha256Hex(await f.arrayBuffer());
     const shaOut = await NC.sha256Hex(await blob.arrayBuffer());
     say((encrypting ? 'Cifrato' : 'Decifrato') + ' in ' + secs(pms) + (ms ? ' (chiave ' + secs(ms) + ')' : '') + '. Scaricato come ' + name
+      + (encrypting ? ' (il nome originale è dentro la parte cifrata)' : original ? ' (nome originale)' : ' (file del formato precedente, senza nome)')
       + ' (' + (blob.size / 1048576).toLocaleString('it-IT', { maximumFractionDigits: 1 }) + ' MB).'
       + '\nSHA-256 del file scelto: ' + shaIn.slice(0, 16) + '…'
       + '\nSHA-256 del risultato:   ' + shaOut.slice(0, 16) + '…'
