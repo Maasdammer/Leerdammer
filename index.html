@@ -27,6 +27,7 @@
   #stato { margin-top: 12px; padding: 10px; border-radius: 6px; background: #8881; min-height: 2.6em; white-space: pre-wrap; }
   #stato.errore { background: #c003; }
   #stato.ok { background: #0a03; }
+  .nota { margin: 4px 0 0; min-height: 1.3em; font-size: 0.9em; opacity: 0.8; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -38,8 +39,10 @@
 
   <label for="frase">Frase</label>
   <input id="frase" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <p id="notaFrase" class="nota" role="status"></p>
   <div class="riga">
     <label class="piccolo"><input id="mostra" type="checkbox"> mostra la frase</label>
+    <button id="dimentica" class="secondario" hidden>Dimentica frase</button>
   </div>
   <div id="bloccoRipeti" hidden>
     <label for="ripeti">Ripeti la frase</label>
@@ -265,54 +268,124 @@ const NC = (() => {
     return bytesToHex(new Uint8Array(await subtle.digest('SHA-256', data)));
   }
 
+  // Impronta corta della chiave, come Get-ImprontaChiave di testo-comune.ps1: SHA-256("impronta" | K), primi 4 byte.
+  // Non è un segreto: dice se una frase dà la chiave giusta senza rivelarla.
+  async function keyPrint(bits) {
+    const tag = utf8.encode('impronta');
+    const d = new Uint8Array(tag.length + bits.length);
+    d.set(tag); d.set(bits, tag.length);
+    const h = new Uint8Array(await subtle.digest('SHA-256', d));
+    d.fill(0);
+    return bytesToHex(h.subarray(0, 4));
+  }
+  // Chiave e impronta con un solo PBKDF2; i byte della chiave si azzerano subito (resta solo la chiave non estraibile).
+  async function deriveKeyAndPrint(phrase) {
+    const bits = await deriveBits(phrase);
+    try { return { key: await importRawKey(bits), print: await keyPrint(bits) }; } finally { bits.fill(0); }
+  }
+
+  // Frase della sessione (02/12): in memoria resta solo la chiave verificata (non estraibile) con la sua impronta, mai la
+  // frase. expected = impronta della chiave giusta ('' = non impostata nella pagina: si verifica decifrando o ripetendo).
+  // key(frase): campo vuoto = chiave verificata, se c'è ('vuota' se non c'è); frase scritta = chiave nuova, rifiutata
+  // con 'frase' se l'impronta non corrisponde. checked = chiave già verificata; altrimenti pending va passato ad accept
+  // dopo una decifrazione riuscita o la frase ripetuta.
+  function phraseSession(expected, derive = deriveKeyAndPrint) {
+    let current = null;
+    return {
+      get verified() { return current !== null; },
+      forget() { current = null; },
+      accept(pending) { if (pending) current = pending; },
+      async key(phrase) {
+        if (!normalizePhrase(phrase)) {
+          if (current) return { key: current.key, ms: 0, checked: true, reused: true };
+          throw new NcError('vuota');
+        }
+        const t0 = performance.now();
+        const k = await derive(phrase);
+        const ms = performance.now() - t0;
+        if (current && k.print === current.print) return { key: current.key, ms, checked: true, reused: false };
+        if (expected) {
+          if (k.print !== expected) throw new NcError('frase');
+          current = k;
+          return { key: k.key, ms, checked: true, reused: false };
+        }
+        return { key: k.key, ms, checked: false, reused: false, pending: k };
+      },
+    };
+  }
+
   return { SALT, ITERATIONS, PAD, CHUNK, NcError, normalizePhrase, deriveKey, deriveBits, importRawKey, encryptText,
     decryptText, looksEncrypted, readV, formatV, stampV, encryptFile, decryptFile, sha256Hex, bytesToHex, hexToBytes,
-    toBase64, fromBase64 };
+    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession };
 })();
 // NC-CORE-END
 
 (() => {
   const $ = (id) => document.getElementById(id);
-  const frase = $('frase'), ripeti = $('ripeti'), testo = $('testo'), stato = $('stato');
-  let cache = null;          // { norm, key, ms }: la chiave dell'ultima frase, calcolata una volta
-  let verified = null;       // frase normalizzata che ha già decifrato qualcosa in questa sessione
+  const frase = $('frase'), ripeti = $('ripeti'), testo = $('testo'), stato = $('stato'), nota = $('notaFrase');
+  // Impronta corta della chiave giusta (8 cifre esadecimali, non è un segreto): la scrive pubblica.ps1 dal file della
+  // chiave. Vuota = la pagina non sa quale sia la frase giusta: cifrando con una frase mai verificata va ripetuta.
+  const IMPRONTA_CHIAVE = '';
+  // Frase verificata tenuta solo in memoria (02/12): mai in localStorage o sessionStorage; via con Dimentica frase o
+  // alla chiusura della pagina.
+  const session = NC.phraseSession(IMPRONTA_CHIAVE);
   let baseV = null;          // v del testo decifrato, base della prossima cifratura
   let busy = false;
 
   function say(msg, kind) { stato.textContent = msg; stato.className = kind || ''; }
+  // Messaggi sulla frase: sotto il campo, neutri, mai in rosso.
+  function note(msg) { nota.textContent = msg; }
   function secs(ms) { return (ms / 1000).toLocaleString('it-IT', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' s'; }
   function localTime(ms) { return new Date(ms).toLocaleString('it-IT'); }
 
-  async function keyFor() {
-    const raw = frase.value;
-    const norm = NC.normalizePhrase(raw);
-    if (!norm) throw new Error('Scrivi la frase.');
-    if (cache && cache.norm === norm) return { key: cache.key, norm, ms: 0 };
-    say('Calcolo della chiave…');
-    const t0 = performance.now();
-    const key = await NC.deriveKey(raw);
-    const ms = performance.now() - t0;
-    cache = { norm, key, ms };
-    return { key, norm, ms };
+  // Frase verificata: il campo si svuota (la frase non resta nella pagina), Cifra e Decifra usano la chiave in memoria.
+  function remembered() {
+    frase.value = ''; ripeti.value = '';
+    $('bloccoRipeti').hidden = true;
+    frase.placeholder = 'frase in memoria';
+    $('dimentica').hidden = false;
+    note('Frase verificata, tenuta in memoria finché la pagina resta aperta.');
   }
-  // Cifrare con una frase mai provata: va ripetuta, altrimenti un errore di battitura darebbe un testo illeggibile.
-  function checkRepeat(norm) {
-    if (verified === norm) return true;
+  function forgotten(msg) {
+    session.forget();
+    frase.value = ''; ripeti.value = '';
+    $('bloccoRipeti').hidden = true;
+    frase.placeholder = '';
+    $('dimentica').hidden = true;
+    note(msg);
+  }
+  async function keyFor() {
+    if (NC.normalizePhrase(frase.value)) say('Calcolo della chiave…');
+    const r = await session.key(frase.value);
+    if (r.checked && !r.reused) remembered();
+    return r;
+  }
+  // Solo con l'impronta vuota: cifrare con una frase mai verificata chiede di ripeterla, altrimenti un errore di battitura
+  // darebbe un testo che nessuno legge. Con l'impronta la frase è già verificata da keyFor.
+  function confirmNew(r) {
+    if (r.checked) return true;
     const box = $('bloccoRipeti');
     if (box.hidden) {
       box.hidden = false; ripeti.value = ''; ripeti.focus();
-      say('Questa frase non ha ancora decifrato nulla: ripetila nel campo "Ripeti la frase" e premi di nuovo Cifra.', 'errore');
+      note('Frase non ancora verificata: ripetila qui sotto e premi di nuovo Cifra.');
+      say('');
       return false;
     }
-    if (NC.normalizePhrase(ripeti.value) !== norm) {
-      say('Le due frasi sono diverse.', 'errore');
+    if (NC.normalizePhrase(ripeti.value) !== NC.normalizePhrase(frase.value)) {
+      note('Le due frasi sono diverse.');
+      say('');
       return false;
     }
+    session.accept(r.pending);
+    remembered();
     return true;
   }
   function explain(e) {
     if (e instanceof NC.NcError) {
-      if (e.message === 'chiave') return 'Non si decifra: frase sbagliata, oppure testo o file di un\'altra frase.';
+      if (e.message === 'chiave') {
+        return IMPRONTA_CHIAVE ? 'Non si decifra: il testo o il file è di un\'altra frase, oppure è alterato.'
+          : 'Non si decifra: frase sbagliata, oppure testo o file di un\'altra frase.';
+      }
       if (e.message === 'alterato') return 'Il file è incompleto o alterato.';
       return 'Il contenuto non è un testo cifrato completo: ricopialo per intero.';
     }
@@ -322,7 +395,13 @@ const NC = (() => {
     if (busy) return;
     busy = true;
     document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-    try { await fn(); } catch (e) { say(explain(e), 'errore'); }
+    try { await fn(); } catch (e) {
+      if (e instanceof NC.NcError && (e.message === 'frase' || e.message === 'vuota')) {
+        note(e.message === 'frase' ? 'Frase errata.' : 'Scrivi la frase.');
+        say('');
+        if (e.message === 'frase') { frase.focus(); frase.select(); }
+      } else say(explain(e), 'errore');
+    }
     finally { busy = false; document.querySelectorAll('button').forEach((b) => { b.disabled = false; }); }
   }
 
@@ -333,7 +412,14 @@ const NC = (() => {
     return;
   }
 
-  frase.addEventListener('input', () => { $('bloccoRipeti').hidden = true; ripeti.value = ''; });
+  frase.addEventListener('input', () => {
+    $('bloccoRipeti').hidden = true; ripeti.value = '';
+    note(session.verified && !frase.value ? 'Frase verificata, tenuta in memoria finché la pagina resta aperta.' : '');
+  });
+  $('dimentica').addEventListener('click', () => { forgotten('Frase dimenticata.'); say(''); frase.focus(); });
+  // chiusura della pagina (o pagina messa da parte dal browser): la chiave in memoria si cancella
+  window.addEventListener('pagehide', () => forgotten(''));
+  window.addEventListener('pageshow', (e) => { if (e.persisted) forgotten(''); });
   $('mostra').addEventListener('change', (e) => {
     const t = e.target.checked ? 'text' : 'password';
     frase.type = t; ripeti.type = t;
@@ -360,11 +446,12 @@ const NC = (() => {
   }));
 
   $('decifra').addEventListener('click', () => run(async () => {
-    const { key, norm, ms } = await keyFor();
+    const r = await keyFor();
+    const { key, ms } = r;
     const t0 = performance.now();
     const plain = await NC.decryptText(key, testo.value);
     const dms = performance.now() - t0;
-    verified = norm;
+    if (!r.checked) { session.accept(r.pending); remembered(); }
     baseV = NC.readV(plain);
     testo.value = plain;
     let msg = 'Decifrato.' + (ms ? ' Chiave ' + secs(ms) + ',' : '') + ' decifrazione ' + secs(dms) + '.';
@@ -378,8 +465,9 @@ const NC = (() => {
   $('cifra').addEventListener('click', () => run(async () => {
     if (NC.looksEncrypted(testo.value)) throw new Error('Il riquadro contiene già un testo cifrato: premi prima Decifra.');
     if (!testo.value.trim()) throw new Error('Il riquadro è vuoto.');
-    const { key, norm, ms } = await keyFor();
-    if (!checkRepeat(norm)) return;
+    const r = await keyFor();
+    if (!confirmNew(r)) return;
+    const { key, ms } = r;
     const stamped = NC.stampV(testo.value, baseV, Date.now());
     const t0 = performance.now();
     const out = await NC.encryptText(key, stamped.text);
@@ -387,9 +475,7 @@ const NC = (() => {
     const back = await NC.decryptText(key, out);
     if (back !== stamped.text.replace(/ +$/, '')) throw new Error('Controllo fallito: il testo cifrato non si ridecifra uguale. Non usarlo.');
     const cms = performance.now() - t0;
-    verified = norm;
     baseV = stamped.v;
-    $('bloccoRipeti').hidden = true;
     testo.value = out;
     say('Cifrato e ricontrollato.' + (ms ? ' Chiave ' + secs(ms) + ',' : '') + ' cifratura ' + secs(cms) + '.\nv = '
       + NC.formatV(stamped.v) + ' (ora locale ' + localTime(stamped.v) + '), ' + out.length + ' caratteri.\nOra premi Copia.', 'ok');
@@ -427,8 +513,9 @@ const NC = (() => {
   async function processFile(encrypting) {
     const f = $('file').files[0];
     if (!f) throw new Error('Scegli un file.');
-    const { key, norm, ms } = await keyFor();
-    if (encrypting && !checkRepeat(norm)) return;
+    const r = await keyFor();
+    if (encrypting && !confirmNew(r)) return;
+    const { key, ms } = r;
     const read = async (a, b) => new Uint8Array(await f.slice(a, b).arrayBuffer());
     const progress = (i, n) => say((encrypting ? 'Cifratura' : 'Decifrazione') + ': blocco ' + i + ' di ' + n);
     const t0 = performance.now();
@@ -436,7 +523,7 @@ const NC = (() => {
     const res = encrypting ? { parts: await NC.encryptFile(key, f.size, read, progress, f.name) }
       : await NC.decryptFile(key, f.size, read, progress);
     const pms = performance.now() - t0;
-    if (!encrypting) verified = norm;
+    if (!encrypting && !r.checked) { session.accept(r.pending); remembered(); }
     const original = encrypting ? null : safeName(res.name);
     const name = encrypting ? NC.bytesToHex(crypto.getRandomValues(new Uint8Array(6))) + '.bin'
       : original || f.name.replace(/\.bin$/i, '') + '.apk';     // formato precedente senza nome: come prima
