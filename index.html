@@ -27,8 +27,32 @@
   #stato { margin-top: 12px; padding: 10px; border-radius: 6px; background: #8881; min-height: 2.6em; white-space: pre-wrap; }
   #stato.errore { background: #c003; }
   #stato.ok { background: #0a03; }
-  .nota { margin: 4px 0 0; min-height: 1.3em; font-size: 0.9em; opacity: 0.8; }
+  .nota { margin: 4px 0 0; min-height: 1.3em; font-size: 0.9em; opacity: 0.8; white-space: pre-wrap; }
   [hidden] { display: none !important; }
+  /* Scheda VPN (FASE7 §4.2): tabelle su PC, schede impilate sul telefono; stessi colori della pagina. */
+  main.largo { max-width: 1200px; }
+  h2 { font-size: 1.1em; margin: 20px 0 4px; }
+  table.vpn { width: 100%; border-collapse: collapse; }
+  table.vpn th { text-align: left; font-size: 0.9em; padding: 6px 4px; border-bottom: 1px solid var(--bordo); }
+  table.vpn td { padding: 4px; vertical-align: middle; }
+  table.vpn input, table.vpn select { width: 100%; min-width: 4em; padding: 8px; font-size: 16px; border: 1px solid var(--bordo); border-radius: 6px; background: transparent; color: inherit; }
+  table.vpn button { padding: 8px 10px; }
+  table.vpn input[inputmode=numeric] { width: 6em; }
+  table.vpn .num { width: 2.5em; opacity: 0.8; }
+  table.vpn .comandi { white-space: nowrap; }
+  .password { display: flex; gap: 4px; }
+  [aria-invalid=true] { background: #c003 !important; }
+  @media (max-width: 760px) {
+    table.vpn thead { display: none; }
+    table.vpn, table.vpn tbody, table.vpn tr, table.vpn td { display: block; width: 100%; }
+    table.vpn tr { border: 1px solid var(--bordo); border-radius: 6px; padding: 8px; margin-top: 10px; }
+    table.vpn td { padding: 3px 0; }
+    table.vpn input[inputmode=numeric] { width: 100%; }
+    table.vpn td[data-etichetta]::before { content: attr(data-etichetta); display: block; font-weight: 600; font-size: 0.9em; margin-bottom: 2px; }
+    table.vpn .comandi { display: flex; gap: 8px; padding-top: 8px; }
+    table.vpn td.num { width: 100%; font-weight: 600; opacity: 1; }
+    table.vpn td.num::before { content: attr(data-titolo) ' '; }
+  }
 </style>
 </head>
 <body>
@@ -52,6 +76,7 @@
   <div class="schede" role="tablist">
     <button id="schedaTesto" role="tab" aria-selected="true">Testo</button>
     <button id="schedaFile" role="tab" aria-selected="false">File</button>
+    <button id="schedaVpn" role="tab" aria-selected="false">VPN</button>
   </div>
 
   <section id="pannelloTesto">
@@ -71,6 +96,40 @@
     <div class="riga">
       <button id="cifraFile">Cifra</button>
       <button id="decifraFile">Decifra</button>
+    </div>
+  </section>
+
+  <section id="pannelloVpn" hidden>
+    <p id="vpnVuoto" class="nota">Decifra prima il testo nella scheda Testo: la sezione VPN lavora sul testo decifrato e
+      ne riscrive le righe vpn.* in fondo.</p>
+    <div id="vpnModulo" hidden>
+      <label for="vpnFile">Importa profili .ovpn o .zip (si aprono qui, nessun invio)</label>
+      <input id="vpnFile" type="file" accept=".ovpn,.zip,.txt" multiple>
+      <div class="riga"><button id="vpnImporta">Importa</button></div>
+      <p id="vpnRiepilogo" class="nota" role="status"></p>
+
+      <h2>Gruppi</h2>
+      <table id="vpnGruppi" class="vpn">
+        <thead><tr><th>Nome</th><th>Credenziali</th><th>mssfix</th><th>Cifrari</th><th>Profili</th><th>Account</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p id="vpnNotaGruppi" class="nota"></p>
+
+      <h2>Profili</h2>
+      <table id="vpnProfili" class="vpn">
+        <thead><tr><th class="num">#</th><th>Nome</th><th>Gruppo</th><th>Host</th><th>Porta</th><th>IP di riserva</th><th>verify-x509-name</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="riga"><button id="vpnNuovoProfilo" class="secondario">Aggiungi profilo</button></div>
+      <p id="vpnNotaProfili" class="nota"></p>
+
+      <h2>Account</h2>
+      <table id="vpnAccount" class="vpn">
+        <thead><tr><th class="num">#</th><th>Gruppo</th><th>Utente</th><th>Password</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="riga"><button id="vpnNuovoAccount" class="secondario">Aggiungi account</button></div>
+      <p id="vpnNotaAccount" class="nota"></p>
     </div>
   </section>
 
@@ -320,12 +379,623 @@ const NC = (() => {
 })();
 // NC-CORE-END
 
+// VPN-CORE-START
+// Sezione VPN (FASE7 §4): righe vpn.* del testo decifrato e import locale dei profili .ovpn/zip, senza rete (lo zip si
+// apre nel browser con DecompressionStream). Le regole di lettura sono quelle dell'app (RemoteConfig.parse, VpnConfig,
+// OvpnText.sanitize): la parità si prova con pagina/vettori-vpn.mjs e VpnPageParityTest, il resto con prova-vpn.mjs.
+//   vpn.g.<gruppo>=<base64 della parte comune>
+//   vpn.p.<n>=<nome>|<gruppo>|<host>|<porta>|udp|<IP di riserva separati da spazi>|<verify-x509-name>
+//   vpn.a.<n>=<gruppo>|<utente>|<password>
+const VPN = (() => {
+  const PREFIX = 'vpn.';
+  const GROUP_NAME = /^[A-Za-z0-9_-]{1,40}$/;
+  const INDEX = /^\d{1,4}$/;
+  const HOST = /^[A-Za-z0-9.-]{1,253}$/;
+  const OCTET = '(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+  const IPV4 = new RegExp('^' + OCTET + '(\\.' + OCTET + '){3}$');
+  const IPV6 = /^[0-9A-Fa-f:]{2,39}$/;
+  const JAVA_SPACES = /[ \t\n\x0B\f\r]+/;      // \s di Java: solo spazi ASCII
+  // Spazi che toglie trim() di Kotlin (Character.isWhitespace o isSpaceChar): non il BOM, sì 1C–1F.
+  const KT_WS = '\\t\\n\\v\\f\\r\\x1c-\\x20\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
+  const KT_TRIM = new RegExp('^[' + KT_WS + ']+|[' + KT_WS + ']+$', 'g');
+  const KT_TRAIL = new RegExp('[' + KT_WS + ']$');
+  const utf8 = new TextEncoder();
+  const keepBom = new TextDecoder('utf-8', { ignoreBOM: true });   // come String(bytes, UTF_8) di Java
+  const fileText = new TextDecoder('utf-8');                        // file importati: il BOM si toglie
+
+  class VpnError extends Error {}
+
+  function trim(s) { return s.replace(KT_TRIM, ''); }
+  function hasControl(s) { for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x20 || c === 0x7f) return true; } return false; }
+  function isIp(s) { return IPV4.test(s) || (s.includes(':') && IPV6.test(s)); }
+  function isHost(s) { return isIp(s) || (HOST.test(s) && s[0] !== '-' && s[0] !== '.'); }
+  // toIntOrNull di Kotlin per le cifre ASCII (segno ammesso, fuori da Int → null)
+  function toInt(s) {
+    if (!/^[+-]?[0-9]+$/.test(s)) return null;
+    const v = Number(s);
+    return v > 2147483647 || v < -2147483648 ? null : v;
+  }
+
+  // Base64 rigoroso come ConfigCipher.decodeBase64: null se non valido.
+  function b64decode(s) {
+    if (!s || s.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function b64encode(s) {
+    const u8 = utf8.encode(s);
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+
+  // Campi: | e % dentro i valori diventano %7C e %25; l'app li rimette in un solo passaggio da sinistra.
+  function encodeField(s) { return s.replace(/[\r\n]/g, '').replace(/%/g, '%25').replace(/\|/g, '%7C'); }
+  function decode(s) {
+    if (!s.includes('%')) return s;
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '%' && i + 2 < s.length) {
+        const code = s.substr(i + 1, 2);
+        if (code.toUpperCase() === '7C') { out += '|'; i += 2; continue; }
+        if (code === '25') { out += '%'; i += 2; continue; }
+      }
+      out += c;
+    }
+    return out;
+  }
+  function fields(value) { return value.split('|').map(decode); }
+
+  // Righe del testo come RemoteConfig.parse: chiave e valore tolti gli spazi, vale la prima riga di ogni chiave.
+  function readLines(text) {
+    const map = new Map();
+    for (const raw of text.split('\n')) {
+      const r = raw.replace(/\r+$/, '');
+      const i = r.indexOf('=');
+      if (i <= 0) continue;
+      const k = trim(r.slice(0, i));
+      if (!map.has(k)) map.set(k, trim(r.slice(i + 1)));
+    }
+    return map;
+  }
+  function splitKey(key) {
+    const rest = key.slice(PREFIX.length);
+    const dot = rest.indexOf('.');
+    return dot < 0 ? { kind: '', id: '' } : { kind: rest.slice(0, dot), id: rest.slice(dot + 1) };
+  }
+  function indexOf(key) { return parseInt(key.slice(key.lastIndexOf('.') + 1), 10); }
+
+  // --- Pulizia della parte comune: come OvpnText.sanitize ---
+  const ALLOWED_BLOCKS = new Set(['ca', 'cert', 'key', 'tls-auth', 'tls-crypt', 'tls-crypt-v2', 'extra-certs']);
+  const DENIED = new Set([
+    'remote', 'remote-random', 'remote-random-hostname', 'verify-x509-name', 'config',
+    'comp-lzo', 'compress', 'comp-noadapt', 'fragment', 'secret', 'pkcs12',
+    'sndbuf', 'rcvbuf', 'pull-filter', 'fast-io', 'reneg-bytes', 'persist-remote-ip', 'auth-nocache',
+    'up', 'down', 'route-up', 'route-pre-down', 'ipchange', 'tls-verify', 'client-connect', 'client-disconnect',
+    'learn-address', 'auth-user-pass-verify', 'script-security', 'plugin',
+    'management', 'management-hold', 'management-query-passwords', 'management-client', 'log', 'log-append',
+    'status', 'syslog', 'daemon', 'writepid', 'cd', 'chroot', 'user', 'group', 'askpass',
+    'http-proxy', 'http-proxy-option', 'http-proxy-user-pass', 'socks-proxy',
+  ]);
+  const OPEN_TAG = /^<([A-Za-z0-9-]+)>$/;
+  function optionName(line) { return line.split(' ')[0].split('\t')[0].replace(/^--/, '').toLowerCase(); }
+  function closeOf(lines, from, tag) {
+    for (let j = from; j < lines.length; j++) if (lines[j].toLowerCase() === '</' + tag + '>') return j;
+    return -1;
+  }
+
+  function sanitize(text) {
+    const out = [];
+    const removed = [];
+    const drop = (r) => { if (!removed.includes(r)) removed.push(r); };
+    let needsCredentials = false;
+    const lines = text.split('\n').map((l) => trim(l.replace(/\r+$/, '')));
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i++];
+      if (!line || line[0] === '#' || line[0] === ';') continue;
+      const open = OPEN_TAG.exec(line);
+      if (open) {
+        const tag = open[1].toLowerCase();
+        const end = closeOf(lines, i, tag);
+        if (end < 0) { drop('<' + tag + '> senza chiusura'); break; }
+        if (ALLOWED_BLOCKS.has(tag)) {
+          out.push('<' + tag + '>');
+          for (let j = i; j < end; j++) if (lines[j]) out.push(lines[j]);
+          out.push('</' + tag + '>');
+        } else {
+          drop('<' + tag + '>');
+          // credenziali in linea: i valori si tolgono, ma il gruppo le chiede come con la direttiva
+          if (tag === 'auth-user-pass') { if (!needsCredentials) out.push('auth-user-pass'); needsCredentials = true; }
+        }
+        i = end + 1;
+        continue;
+      }
+      if (line[0] === '<') { drop('tag isolato'); continue; }
+      const name = optionName(line);
+      if (name === 'auth-user-pass') { if (!needsCredentials) out.push('auth-user-pass'); needsCredentials = true; }
+      else if (DENIED.has(name)) drop(name);
+      else out.push(line);
+    }
+    return { text: out.map((l) => l + '\n').join(''), needsCredentials, removed };
+  }
+
+  // --- Lettura delle righe come l'app (VpnConfig.parse) ---
+  function profileOf(key, value, groups, rejected) {
+    const f = fields(value);
+    const no = (why) => { rejected.push(key + ': ' + why); return null; };
+    if (f.length < 5 || f.length > 7) return no('campi');
+    if (f.some(hasControl)) return no('caratteri di controllo');
+    const name = trim(f[0]);
+    if (!name) return no('nome');
+    const group = trim(f[1]);
+    if (!groups.has(group)) return no('gruppo assente');
+    const host = trim(f[2]);
+    if (!isHost(host)) return no('host');
+    const port = toInt(trim(f[3]));
+    if (port == null || port < 1 || port > 65535) return no('porta');
+    if (trim(f[4]).toLowerCase() !== 'udp') return no('protocollo diverso da udp');
+    const ips = trim(f.length > 5 ? f[5] : '').split(JAVA_SPACES).filter((s) => s);
+    const good = ips.filter(isIp);
+    if (good.length !== ips.length) rejected.push(key + ': ' + (ips.length - good.length) + ' IP di riserva non validi');
+    const x509 = f.length > 6 ? trim(f[6]) : '';
+    return { n: indexOf(key), name, group, host, port, ips: good, x509: x509 || null };
+  }
+  function accountOf(key, value, groups, rejected) {
+    const f = fields(value);
+    const no = (why) => { rejected.push(key + ': ' + why); return null; };
+    if (f.length !== 3) return no('campi');
+    if (f.some(hasControl)) return no('caratteri di controllo');
+    const group = trim(f[0]);
+    if (!groups.has(group)) return no('gruppo assente');
+    if (!f[1] || !f[2]) return no('utente o password vuoti');
+    return { n: indexOf(key), group, user: f[1], password: f[2] };
+  }
+  // Gruppo come lo legge l'app: { name, common, needsCredentials } oppure il motivo dello scarto.
+  function groupOf(id, value) {
+    if (!GROUP_NAME.test(id)) return 'nome del gruppo';
+    const bytes = b64decode(value);
+    if (!bytes) return 'base64';
+    const clean = sanitize(keepBom.decode(bytes));
+    if (!trim(clean.text)) return 'parte comune vuota';
+    return { name: id, common: clean.text, needsCredentials: clean.needsCredentials };
+  }
+
+  // Ciò che l'app ricava dal testo: gruppi, profili e account validi in ordine di n, righe scartate ("chiave: motivo").
+  function parse(text) {
+    const rejected = [];
+    const groups = new Map();
+    const rawP = [], rawA = [];
+    for (const [key, value] of readLines(text)) {
+      if (!key.startsWith(PREFIX)) continue;
+      const { kind, id } = splitKey(key);
+      if (kind === 'g') {
+        const g = groupOf(id, value);
+        if (typeof g === 'string') rejected.push(key + ': ' + g); else groups.set(id, g);
+      } else if (kind === 'p') { if (INDEX.test(id)) rawP.push([key, value]); else rejected.push(key + ': indice'); }
+      else if (kind === 'a') { if (INDEX.test(id)) rawA.push([key, value]); else rejected.push(key + ': indice'); }
+      else rejected.push(key + ': tipo sconosciuto');
+    }
+    const byN = (a, b) => a.n - b.n;
+    const profiles = rawP.map(([k, v]) => profileOf(k, v, groups, rejected)).filter((p) => p).sort(byN);
+    const accounts = rawA.map(([k, v]) => accountOf(k, v, groups, rejected)).filter((a) => a).sort(byN);
+    // come l'app: un gruppo con almeno un account chiede le credenziali anche senza auth-user-pass nel testo
+    for (const g of groups.values()) {
+      if (!g.needsCredentials && accounts.some((a) => a.group === g.name)) {
+        g.common += 'auth-user-pass\n';
+        g.needsCredentials = true;
+      }
+    }
+    const usable = profiles.filter((p) => {
+      const g = groups.get(p.group);
+      return g && (!g.needsCredentials || accounts.some((a) => a.group === p.group));
+    }).map((p) => p.n);
+    return { groups: [...groups.values()], profiles, accounts, rejected, usable };
+  }
+  // Come VpnConfig.summary: la riga che l'app scrive nel log.
+  function summary(c) {
+    return c.groups.length + ' gruppi, ' + c.profiles.length + ' profili (' + c.usable.length + ' utilizzabili), '
+      + c.accounts.length + ' account' + (c.rejected.length ? ', scartate: ' + c.rejected.join('; ') : '');
+  }
+
+  // --- Modulo: modello { groups: [{name, common}], profiles: [{name, group, host, port, ips, x509}], accounts:
+  // [{group, user, password}] }, tutto testo. Si legge dal testo all'apertura della scheda e si riscrive a ogni modifica.
+  function load(text) {
+    const dropped = [];
+    const groups = [], P = [], A = [];
+    for (const [key, value] of readLines(text)) {
+      if (!key.startsWith(PREFIX)) continue;
+      const { kind, id } = splitKey(key);
+      if (kind === 'g') {
+        const g = groupOf(id, value);
+        if (typeof g === 'string') dropped.push(key + ': ' + g); else groups.push({ name: g.name, common: g.common });
+      } else if ((kind === 'p' || kind === 'a') && !INDEX.test(id)) dropped.push(key + ': indice');
+      else if (kind === 'p') {
+        const f = fields(value);
+        if (f.length < 5 || f.length > 7) dropped.push(key + ': campi');
+        else if (trim(f[4]).toLowerCase() !== 'udp') dropped.push(key + ': protocollo diverso da udp');
+        else P.push({ n: indexOf(key), name: trim(f[0]), group: trim(f[1]), host: trim(f[2]), port: trim(f[3]),
+          ips: trim(f[5] || '').split(JAVA_SPACES).filter((s) => s).join(' '), x509: trim(f[6] || '') });
+      } else if (kind === 'a') {
+        const f = fields(value);
+        if (f.length !== 3) dropped.push(key + ': campi');
+        else A.push({ n: indexOf(key), group: trim(f[0]), user: f[1], password: f[2] });
+      } else dropped.push(key + ': tipo sconosciuto');
+    }
+    const byN = (a, b) => a.n - b.n;
+    const strip = ({ n, ...rest }) => rest;
+    return { model: { groups, profiles: P.sort(byN).map(strip), accounts: A.sort(byN).map(strip) }, dropped };
+  }
+  function profileValue(p) {
+    const ips = trim(p.ips).split(/\s+/).filter((s) => s).join(' ');
+    return [trim(p.name), trim(p.group), trim(p.host), trim(p.port), 'udp', ips, trim(p.x509)].map(encodeField).join('|');
+  }
+  function accountValue(a) { return [trim(a.group), a.user, a.password].map(encodeField).join('|'); }
+  // Il gruppo chiede le credenziali: auth-user-pass (direttiva o blocco in linea) o almeno un account nel modulo.
+  function needsCredentials(model, g) {
+    return sanitize(g.common).needsCredentials || model.accounts.some((a) => trim(a.group) === g.name);
+  }
+  // Righe vpn.* del modello: gruppi, profili e account numerati da 1 nell'ordine del modulo. Un gruppo con account e
+  // senza auth-user-pass riceve la riga, così il testo dice da solo che le credenziali vanno mandate.
+  function write(model) {
+    const common = (g) => (needsCredentials(model, g) && !sanitize(g.common).needsCredentials ? setOption(g.common, 'auth-user-pass', '') : g.common);
+    return [
+      ...model.groups.map((g) => 'vpn.g.' + g.name + '=' + b64encode(common(g))),
+      ...model.profiles.map((p, i) => 'vpn.p.' + (i + 1) + '=' + profileValue(p)),
+      ...model.accounts.map((a, i) => 'vpn.a.' + (i + 1) + '=' + accountValue(a)),
+    ];
+  }
+  // Una riga che l'app legge come vpn.*: chiave (prima di =, senza spazi) che comincia con "vpn.".
+  function isVpnLine(l) {
+    const r = l.replace(/\r+$/, '');
+    const i = r.indexOf('=');
+    return i > 0 && trim(r.slice(0, i)).startsWith(PREFIX);
+  }
+  // Testo con le righe vpn.* tolte dovunque fossero e quelle nuove in fondo, dopo una riga vuota.
+  function replaceRows(text, rows) {
+    const kept = text.replace(/\r\n?/g, '\n').split('\n').filter((l) => !isVpnLine(l));
+    while (kept.length && !trim(kept[kept.length - 1])) kept.pop();
+    return kept.join('\n') + (rows.length ? '\n\n' + rows.join('\n') : '');
+  }
+  // Motivi per riga del modulo, letti con le regole dell'app dalle righe che la pagina scriverebbe, più un controllo
+  // della pagina: l'app toglie gli spazi in fondo alla riga, quindi una password non può finire con uno spazio.
+  function check(model) {
+    const c = parse(write(model).join('\n'));
+    const profiles = model.profiles.map(() => []);
+    const accounts = model.accounts.map(() => []);
+    for (const r of c.rejected) {
+      const m = /^vpn\.([pa])\.(\d+): (.*)$/.exec(r);
+      if (m) (m[1] === 'p' ? profiles : accounts)[+m[2] - 1].push(m[3]);
+    }
+    model.accounts.forEach((a, i) => { if (KT_TRAIL.test(a.password)) accounts[i].push('password che finisce con uno spazio'); });
+    return { profiles, accounts, parsed: c };
+  }
+
+  // --- Opzioni della parte comune modificabili dal modulo (mssfix, cifrari) ---
+  // Righe fuori dai blocchi <...>: [{ i, name, args }].
+  function topOptions(lines) {
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const open = OPEN_TAG.exec(lines[i]);
+      if (open) { const end = closeOf(lines, i + 1, open[1].toLowerCase()); if (end > 0) { i = end; continue; } }
+      if (lines[i]) out.push({ i, name: optionName(lines[i]), args: trim(lines[i].slice(lines[i].split(/[ \t]/)[0].length)) });
+    }
+    return out;
+  }
+  function optionArgs(common, name) {
+    const o = topOptions(common.split('\n')).find((x) => x.name === name);
+    return o ? o.args : null;
+  }
+  // args null = toglie l'opzione; altrimenti sostituisce la prima riga (le altre si tolgono) o la aggiunge prima dei blocchi.
+  function setOption(common, name, args) {
+    const lines = common.replace(/\n$/, '').split('\n');
+    const found = topOptions(lines).filter((x) => x.name === name).map((x) => x.i);
+    const line = args === null ? null : (args ? name + ' ' + args : name);
+    if (found.length) {
+      if (line !== null) lines[found[0]] = line;
+      for (const i of found.slice(line !== null ? 1 : 0).reverse()) lines.splice(i, 1);
+    } else if (line !== null) {
+      const block = lines.findIndex((l) => OPEN_TAG.test(l));
+      lines.splice(block < 0 ? lines.length : block, 0, line);
+    }
+    return lines.filter((l) => l !== '').map((l) => l + '\n').join('');
+  }
+  const CIPHERS = /^[A-Za-z0-9-]+(:[A-Za-z0-9-]+)*$/;
+  function groupFields(common) {
+    return {
+      mssfix: optionArgs(common, 'mssfix') || '',
+      ciphers: optionArgs(common, 'data-ciphers') || optionArgs(common, 'ncp-ciphers') || optionArgs(common, 'cipher') || '',
+      needsCredentials: sanitize(common).needsCredentials,
+    };
+  }
+  // mssfix: numero o vuoto (opzione tolta). Cifrari: elenco "A:B:C" o vuoto; cipher = il primo, data-ciphers = l'elenco
+  // se ce n'era già uno o se i cifrari sono più di uno. Restituisce la parte comune nuova o il motivo dell'errore.
+  function setMssfix(common, v) {
+    v = trim(v);
+    if (v && !/^[0-9]{1,5}$/.test(v)) return { error: 'mssfix: un numero, o vuoto' };
+    return { common: setOption(common, 'mssfix', v || null) };
+  }
+  function setCiphers(common, v) {
+    v = trim(v);
+    if (!v) return { common: ['cipher', 'data-ciphers', 'ncp-ciphers'].reduce((t, n) => setOption(t, n, null), common) };
+    if (!CIPHERS.test(v)) return { error: 'cifrari: nomi separati da due punti, per esempio AES-256-GCM:AES-128-GCM' };
+    const list = optionArgs(common, 'data-ciphers') != null || optionArgs(common, 'ncp-ciphers') != null || v.includes(':');
+    let t = setOption(common, 'cipher', v.split(':')[0]);
+    t = setOption(t, 'ncp-ciphers', null);
+    return { common: list ? setOption(t, 'data-ciphers', v) : setOption(t, 'data-ciphers', null) };
+  }
+  // Aggiunte della decisione 12 all'import: mssfix 1400, explicit-exit-notify, cipher esplicito se c'è solo l'elenco.
+  function enrich(common) {
+    let t = common;
+    if (optionArgs(t, 'mssfix') === null) t = setOption(t, 'mssfix', '1400');
+    if (optionArgs(t, 'explicit-exit-notify') === null) t = setOption(t, 'explicit-exit-notify', '');
+    if (optionArgs(t, 'cipher') === null) {
+      const list = optionArgs(t, 'data-ciphers') || optionArgs(t, 'ncp-ciphers');
+      if (list) t = setOption(t, 'cipher', list.split(':')[0]);
+    }
+    return t;
+  }
+
+  // --- Import .ovpn / zip ---
+  const MAX_FILE = 1048576, MAX_ZIP = 20 * 1048576, MAX_ENTRIES = 2000;
+  function baseName(p) { return p.replace(/\\/g, '/').split('/').pop(); }
+  const ACCOUNT_FILE = /^account_(.+)\.txt$/i;
+  function wanted(path) {
+    const b = baseName(path);
+    if (b.startsWith('._') || path.includes('__MACOSX/')) return false;
+    return /\.ovpn$/i.test(b) || ACCOUNT_FILE.test(b);
+  }
+  // .txt con un altro nome: non si legge, ma compare negli avvisi dell'import
+  function otherText(path) {
+    const b = baseName(path);
+    return /\.txt$/i.test(b) && !ACCOUNT_FILE.test(b) && !b.startsWith('._') && !path.includes('__MACOSX/');
+  }
+
+  function zipEntries(bytes, label) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const n = bytes.length;
+    const broken = () => new VpnError(label + ': zip rovinato.');
+    let eocd = -1;
+    for (let i = n - 22; i >= 0 && i >= n - 65557; i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new VpnError(label + ': non è uno zip normale (forse è cifrato): qui si aprono solo zip in chiaro.');
+    const count = dv.getUint16(eocd + 10, true), off = dv.getUint32(eocd + 16, true);
+    if (count === 0xffff || off === 0xffffffff) throw new VpnError(label + ': zip64 non gestito.');
+    if (count > MAX_ENTRIES) throw new VpnError(label + ': troppi file nello zip.');
+    const out = [];
+    let p = off;
+    for (let k = 0; k < count; k++) {
+      if (p + 46 > n || dv.getUint32(p, true) !== 0x02014b50) throw broken();
+      const flags = dv.getUint16(p + 8, true), method = dv.getUint16(p + 10, true);
+      const csize = dv.getUint32(p + 20, true), usize = dv.getUint32(p + 24, true);
+      const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+      const lho = dv.getUint32(p + 42, true);
+      if (p + 46 + nl > n) throw broken();
+      const name = fileText.decode(bytes.subarray(p + 46, p + 46 + nl)).replace(/\\/g, '/');
+      p += 46 + nl + xl + cl;
+      if (name.endsWith('/')) continue;
+      if (flags & 1) throw new VpnError(label + ': zip cifrato, non si apre qui. Importa lo zip in chiaro o i singoli .ovpn.');
+      out.push({ name, method, csize, usize, lho });
+    }
+    return out;
+  }
+  async function inflateRaw(u8, max, label) {
+    const reader = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    const parts = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > max) throw new VpnError(label + ': file troppo grande nello zip.');
+        parts.push(value);
+      }
+    } catch (e) {
+      reader.cancel().catch(() => {});
+      throw e instanceof VpnError ? e : new VpnError(label + ': zip rovinato.');
+    }
+    const out = new Uint8Array(total);
+    let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  async function zipData(bytes, e, label) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const p = e.lho;
+    if (p + 30 > bytes.length || dv.getUint32(p, true) !== 0x04034b50) throw new VpnError(label + ': zip rovinato.');
+    const start = p + 30 + dv.getUint16(p + 26, true) + dv.getUint16(p + 28, true);
+    if (start + e.csize > bytes.length) throw new VpnError(label + ': zip rovinato.');
+    if (e.usize > MAX_FILE) throw new VpnError(label + ': ' + baseName(e.name) + ' troppo grande.');
+    const raw = bytes.subarray(start, start + e.csize);
+    if (e.method === 0) return raw;
+    if (e.method !== 8) throw new VpnError(label + ': ' + baseName(e.name) + ': compressione non gestita.');
+    return inflateRaw(raw, MAX_FILE, label + ': ' + baseName(e.name));
+  }
+  // files: [{ name, bytes }] → [{ path, text }] dei soli .ovpn e account_<gruppo>.txt. Errori prima di toccare il modello.
+  async function expand(files) {
+    const items = [], notes = [];
+    for (const f of files) {
+      if (/\.zip$/i.test(f.name)) {
+        if (f.bytes.length > MAX_ZIP) throw new VpnError(f.name + ': zip troppo grande.');
+        let used = 0, other = 0;
+        for (const e of zipEntries(f.bytes, f.name)) {
+          if (!wanted(e.name)) {
+            if (otherText(e.name)) notes.push(baseName(e.name) + ': non è un account_<gruppo>.txt, non letto.');
+            else other++;
+            continue;
+          }
+          items.push({ path: e.name, text: fileText.decode(await zipData(f.bytes, e, f.name)) });
+          used++;
+        }
+        notes.push(f.name + ': ' + used + ' file letti' + (other ? ', ' + other + ' altri ignorati' : '') + '.');
+      } else if (wanted(f.name)) {
+        if (f.bytes.length > MAX_FILE) throw new VpnError(f.name + ': file troppo grande.');
+        items.push({ path: f.name, text: fileText.decode(f.bytes) });
+      } else if (otherText(f.name)) notes.push(f.name + ': non è un account_<gruppo>.txt, non letto.');
+      else notes.push(f.name + ': né .ovpn né .zip né account_<gruppo>.txt, ignorato.');
+    }
+    return { items, notes };
+  }
+
+  // Dati del .ovpn che non stanno nella parte comune: indirizzo, verify-x509-name, gruppo del mod, credenziali in linea.
+  function readOvpn(text) {
+    const raw = text.split('\n').map((l) => l.replace(/\r+$/, ''));
+    const lines = raw.map(trim);
+    const remotes = [];
+    let port = null, proto = null, x509 = '', tag = null, user = null, password = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      if (line[0] === '#' || line[0] === ';') {
+        const m = /^#[ \t]*nst-pool[ \t]+(\S+)/.exec(line);
+        if (m && tag === null) tag = m[1].toLowerCase();
+        continue;
+      }
+      const open = OPEN_TAG.exec(line);
+      if (open) {
+        const t = open[1].toLowerCase();
+        const end = closeOf(lines, i + 1, t);
+        if (end < 0) break;
+        if (t === 'auth-user-pass') {
+          const cred = raw.slice(i + 1, end).filter((l) => trim(l));
+          if (cred.length >= 2) { user = cred[0]; password = cred[1]; }
+        }
+        i = end;
+        continue;
+      }
+      const name = optionName(line);
+      const args = line.split(/[ \t]+/).slice(1);
+      if (name === 'remote' && args.length) remotes.push(args);
+      else if (name === 'port' && args.length) port = args[0];
+      else if (name === 'proto' && args.length) proto = args[0].toLowerCase();
+      else if (name === 'verify-x509-name') x509 = trim(line.slice(line.split(/[ \t]/)[0].length));
+    }
+    if (!remotes.length) return { error: 'nessuna riga remote, saltato' };
+    const [host, rport, rproto] = remotes[0];
+    const p = (rproto || proto || 'udp').toLowerCase();
+    if (!p.startsWith('udp')) return { error: 'profilo ' + p + ': solo UDP, saltato' };
+    if (!isHost(host)) return { error: 'host non valido, saltato' };
+    const portStr = rport && /^[0-9]{1,5}$/.test(rport) ? rport : (port && /^[0-9]{1,5}$/.test(port) ? port : '1194');
+    // righe remote successive con un IP: IP di riserva (P2)
+    const ips = remotes.slice(1).map((r) => r[0]).filter((h) => isIp(h) && h !== host);
+    return { host, port: portStr, ips: [...new Set(ips)], x509, tag, user, password, extraRemotes: remotes.length - 1 };
+  }
+  function cleanGroupName(s) {
+    const t = s.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 36);
+    return t || 'gruppo';
+  }
+  // Nome proposto (Roberto, 06/12): il gruppo del mod (#nst-pool), altrimenti la parte del nome del file prima del primo
+  // "-", "_" o spazio, in minuscolo (zoog-belgrado.ovpn → zoog).
+  function groupNameFor(tag, path) {
+    if (tag) return cleanGroupName(tag);
+    return cleanGroupName(baseName(path).replace(/\.ovpn$/i, '').split(/[-_\s]/)[0]);
+  }
+  function unique(base, taken) {
+    if (!taken(base)) return base;
+    for (let k = 2; ; k++) if (!taken(base + '-' + k)) return base + '-' + k;
+  }
+  // account_<gruppo>.txt (Roberto, 06/12), righe vuote e commenti "#" saltati, peso sempre ignorato:
+  // - "peso utente password" (mod) o "utente password", una riga per account (la password è il resto della riga);
+  // - come auth-user-pass di OpenVPN: se tutte le righe hanno un solo campo, utente e password a coppie (dispari: ultima
+  //   scartata con un avviso).
+  // Le righe che non rientrano in nessun formato si contano per l'avviso; le altre restano.
+  function readAccounts(text) {
+    const lines = text.split('\n').map((l) => l.trim()).filter((l) => l && l[0] !== '#');
+    if (lines.length && lines.every((l) => !/\s/.test(l))) {
+      const accounts = [];
+      for (let i = 0; i + 1 < lines.length; i += 2) accounts.push([lines[i], lines[i + 1]]);
+      return { accounts, bad: 0, odd: lines.length % 2 === 1 };
+    }
+    const accounts = [];
+    let bad = 0;
+    for (const l of lines) {
+      const m = /^\d+\s+(\S+)\s+(.+)$/.exec(l) || /^(\S+)\s+(.+)$/.exec(l);
+      if (m) accounts.push([m[1], m[2]]); else bad++;
+    }
+    return { accounts, bad, odd: false };
+  }
+  function addAccount(model, group, user, password, rep) {
+    const a = model.accounts.find((x) => x.group === group && x.user === user);
+    if (!a) { model.accounts.push({ group, user, password }); rep.accountsNew++; }
+    else if (a.password !== password) { a.password = password; rep.accountsChanged++; }
+  }
+
+  // Import nel modello: gruppi per parte comune (uguale → stesso gruppo), profili nuovi in fondo (stesso gruppo, host e
+  // porta → già presente), credenziali in linea e account_<gruppo>.txt del mod ("peso utente password", peso ignorato).
+  async function importFiles(model, files) {
+    const { items, notes } = await expand(files);
+    const rep = { groupsNew: [], profilesNew: 0, profilesSame: 0, accountsNew: 0, accountsChanged: 0, notes };
+    const byTag = new Map();
+    const accountFiles = [];
+    for (const it of items) {
+      const base = baseName(it.path);
+      if (ACCOUNT_FILE.test(base)) { accountFiles.push(it); continue; }
+      const r = readOvpn(it.text);
+      if (r.error) { rep.notes.push(base + ': ' + r.error + '.'); continue; }
+      const common = enrich(sanitize(it.text).text);
+      const wantedName = groupNameFor(r.tag, it.path);
+      let g = model.groups.find((x) => x.common === common);
+      if (!g) {
+        const name = unique(wantedName, (n) => model.groups.some((x) => x.name === n));
+        g = { name, common };
+        model.groups.push(g);
+        rep.groupsNew.push(name + (name !== wantedName ? ' (parte comune diversa da ' + wantedName + ')' : ''));
+      }
+      // account_<nome>.txt vale per i gruppi nati da quel nome (#nst-pool o nome del file), anche zoog-2
+      if (!byTag.has(wantedName)) byTag.set(wantedName, new Set());
+      byTag.get(wantedName).add(g.name);
+      const same = model.profiles.find((p) => p.group === g.name && p.host.toLowerCase() === r.host.toLowerCase() && trim(p.port) === r.port);
+      if (same) rep.profilesSame++;
+      else {
+        const stem = trim(base.replace(/\.ovpn$/i, '')) || 'Profilo';
+        const name = unique(stem, (n) => model.profiles.some((p) => p.name === n));
+        model.profiles.push({ name, group: g.name, host: r.host, port: r.port, ips: r.ips.join(' '), x509: r.x509 });
+        rep.profilesNew++;
+      }
+      if (r.extraRemotes) rep.notes.push(base + ': ' + (r.extraRemotes + 1) + ' righe remote, usata la prima' + (r.ips.length ? ' (gli IP delle altre come riserva)' : '') + '.');
+      if (r.user !== null) addAccount(model, g.name, r.user, r.password, rep);
+    }
+    for (const it of accountFiles) {
+      const base = baseName(it.path);
+      const tag = cleanGroupName(ACCOUNT_FILE.exec(base)[1]);
+      const targets = byTag.has(tag) ? [...byTag.get(tag)] : model.groups.filter((g) => g.name.toLowerCase() === tag).map((g) => g.name);
+      if (!targets.length) { rep.notes.push(base + ': nessun gruppo ' + tag + ', account non importati.'); continue; }
+      const { accounts, bad, odd } = readAccounts(it.text);
+      for (const [user, password] of accounts) for (const g of targets) addAccount(model, g, user, password, rep);
+      if (odd) rep.notes.push(base + ': numero dispari di righe (utente e password a coppie), ultima riga scartata.');
+      if (bad) rep.notes.push(base + ': ' + bad + (bad === 1 ? ' riga che non rientra in nessun formato, ignorata.' : ' righe che non rientrano in nessun formato, ignorate.'));
+    }
+    for (const g of model.groups) {
+      if (sanitize(g.common).needsCredentials && !model.accounts.some((a) => a.group === g.name)) {
+        rep.notes.push('Gruppo ' + g.name + ': chiede le credenziali e non ha account, i suoi profili non si usano finché non ne aggiungi uno.');
+      }
+    }
+    return rep;
+  }
+  function describe(rep) {
+    const n = (k, one, many) => k + ' ' + (k === 1 ? one : many);
+    return ['Importati: ' + n(rep.profilesNew, 'profilo nuovo', 'profili nuovi')
+      + (rep.profilesSame ? ' (' + rep.profilesSame + ' già presenti)' : '') + ', '
+      + n(rep.accountsNew, 'account nuovo', 'account nuovi') + (rep.accountsChanged ? ', ' + rep.accountsChanged + ' password aggiornate' : '')
+      + ', ' + (rep.groupsNew.length ? 'gruppi nuovi: ' + rep.groupsNew.join(', ') : 'nessun gruppo nuovo') + '.', ...rep.notes];
+  }
+
+  return { PREFIX, GROUP_NAME, VpnError, trim, decode, encodeField, sanitize, parse, summary, load, write, replaceRows,
+    check, needsCredentials, groupFields, setMssfix, setCiphers, enrich, importFiles, describe, b64encode };
+})();
+// VPN-CORE-END
+
 (() => {
   const $ = (id) => document.getElementById(id);
   const frase = $('frase'), ripeti = $('ripeti'), testo = $('testo'), stato = $('stato'), nota = $('notaFrase');
-  // Impronta corta della chiave giusta (8 cifre esadecimali, non è un segreto): la scrive pubblica.ps1 dal file della
-  // chiave. Vuota = la pagina non sa quale sia la frase giusta: cifrando con una frase mai verificata va ripetuta.
+  // Impronta corta della chiave giusta (8 cifre esadecimali, non è un segreto): la scrive config-chiave.ps1 quando crea
+  // il file della chiave. Vuota = la pagina non sa quale sia la frase giusta: cifrando con una frase mai verificata va
+  // ripetuta.
   const IMPRONTA_CHIAVE = '94b27719';
+  const TEXT_MAX = 64 * 1024 - 512;   // caratteri del testo cifrato: l'app legge dai siti al massimo 64 KiB
   // Frase verificata tenuta solo in memoria (02/12): mai in localStorage o sessionStorage; via con Dimentica frase o
   // alla chiusura della pagina.
   const session = NC.phraseSession(IMPRONTA_CHIAVE);
@@ -394,7 +1064,9 @@ const NC = (() => {
   async function run(fn) {
     if (busy) return;
     busy = true;
-    document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    // si riabilitano solo i pulsanti spenti qui (le frecce in cima e in fondo all'elenco dei profili restano spente)
+    const off = Array.from(document.querySelectorAll('button')).filter((b) => !b.disabled);
+    off.forEach((b) => { b.disabled = true; });
     try { await fn(); } catch (e) {
       if (e instanceof NC.NcError && (e.message === 'frase' || e.message === 'vuota')) {
         note(e.message === 'frase' ? 'Frase errata.' : 'Scrivi la frase.');
@@ -402,7 +1074,7 @@ const NC = (() => {
         if (e.message === 'frase') { frase.focus(); frase.select(); }
       } else say(explain(e), 'errore');
     }
-    finally { busy = false; document.querySelectorAll('button').forEach((b) => { b.disabled = false; }); }
+    finally { busy = false; off.forEach((b) => { b.disabled = false; }); }
   }
 
   // Aperta da un indirizzo che il browser non considera sicuro: senza WebCrypto non si cifra nulla.
@@ -425,15 +1097,17 @@ const NC = (() => {
     frase.type = t; ripeti.type = t;
   });
 
-  function showTab(file) {
-    $('schedaTesto').setAttribute('aria-selected', String(!file));
-    $('schedaFile').setAttribute('aria-selected', String(file));
-    $('pannelloTesto').hidden = file;
-    $('pannelloFile').hidden = !file;
+  const TABS = { Testo: 'pannelloTesto', File: 'pannelloFile', Vpn: 'pannelloVpn' };
+  function showTab(name) {
+    for (const [t, panel] of Object.entries(TABS)) {
+      $('scheda' + t).setAttribute('aria-selected', String(t === name));
+      $(panel).hidden = t !== name;
+    }
+    document.querySelector('main').classList.toggle('largo', name === 'Vpn');
     say('');
+    if (name === 'Vpn') vpnOpen();
   }
-  $('schedaTesto').addEventListener('click', () => showTab(false));
-  $('schedaFile').addEventListener('click', () => showTab(true));
+  for (const t of Object.keys(TABS)) $('scheda' + t).addEventListener('click', () => showTab(t));
 
   // --- Testo ---
   $('incolla').addEventListener('click', () => run(async () => {
@@ -465,6 +1139,11 @@ const NC = (() => {
   $('cifra').addEventListener('click', () => run(async () => {
     if (NC.looksEncrypted(testo.value)) throw new Error('Il riquadro contiene già un testo cifrato: premi prima Decifra.');
     if (!testo.value.trim()) throw new Error('Il riquadro è vuoto.');
+    // righe vpn.* lette come le legge l'app: una riga che l'app scarterebbe non si pubblica
+    const vpnRead = VPN.parse(testo.value);
+    if (vpnRead.rejected.length) {
+      throw new Error('Righe VPN che l\'app scarterebbe: ' + vpnRead.rejected.join('; ') + '.\nCorreggile nella scheda VPN, poi premi di nuovo Cifra.');
+    }
     const r = await keyFor();
     if (!confirmNew(r)) return;
     const { key, ms } = r;
@@ -474,6 +1153,11 @@ const NC = (() => {
     // controllo: il testo appena cifrato si ridecifra uguale
     const back = await NC.decryptText(key, out);
     if (back !== stamped.text.replace(/ +$/, '')) throw new Error('Controllo fallito: il testo cifrato non si ridecifra uguale. Non usarlo.');
+    // l'app scarta le risposte dei siti oltre 64 KiB (RemoteConfigStore.MAX_BYTES); margine per BOM e a capo dei siti
+    if (out.length > TEXT_MAX) {
+      throw new Error('Testo cifrato di ' + out.length + ' caratteri: l\'app ne legge al massimo ' + TEXT_MAX
+        + '. Togli gruppi o profili inutili nella scheda VPN. Il riquadro contiene ancora il testo in chiaro.');
+    }
     const cms = performance.now() - t0;
     baseV = stamped.v;
     testo.value = out;
@@ -548,6 +1232,243 @@ const NC = (() => {
   });
   $('cifraFile').addEventListener('click', () => run(() => processFile(true)));
   $('decifraFile').addEventListener('click', () => run(() => processFile(false)));
+
+  // --- VPN (FASE7 §4.2): modulo sul testo decifrato della casella; ogni modifica riscrive subito le righe vpn.* in
+  // fondo (gruppi, profili, account numerati da 1). Poi Cifra come sempre.
+  let vpn = null;                 // modello del modulo, riletto dal testo a ogni apertura della scheda
+  let vpnDropped = [];            // righe vpn.* che l'app scarta: la pagina le toglie alla prima modifica
+  const groupErrors = new Map();  // "gruppo:campo" → mssfix o cifrari non validi (non applicati)
+
+  function vpnOpen() {
+    const t = testo.value;
+    const ready = !NC.looksEncrypted(t) && NC.readV(t) != null;
+    $('vpnVuoto').hidden = ready;
+    $('vpnModulo').hidden = !ready;
+    vpn = null;
+    if (!ready) return;
+    const r = VPN.load(t);
+    vpn = r.model;
+    vpnDropped = r.dropped;
+    groupErrors.clear();
+    vpnRender();
+  }
+  function vpnWrite() {
+    testo.value = VPN.replaceRows(testo.value, VPN.write(vpn));
+    vpnDropped = [];
+    vpnCheck();
+  }
+
+  function el(tag, attrs, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k === 'text') e.textContent = v;
+      else if (k === 'value') e.value = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v);
+    }
+    for (const c of kids) if (c != null) e.append(c);
+    return e;
+  }
+  const cell = (label, ...kids) => el('td', { 'data-etichetta': label }, ...kids);
+  const numCell = (title, i) => el('td', { class: 'num', 'data-titolo': title }, String(i + 1));
+  function field(k, campo, label, value, onInput, extra) {
+    return el('input', { type: 'text', value, 'data-k': k, 'data-campo': campo, 'aria-label': label, autocomplete: 'off',
+      autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', oninput: (e) => onInput(e.target.value, e.target), ...extra });
+  }
+  function groupSelect(k, value, onChange) {
+    const s = el('select', { 'data-k': k, 'data-campo': 'gruppo', 'aria-label': 'Gruppo', onchange: (e) => onChange(e.target.value) });
+    const names = vpn.groups.map((g) => g.name);
+    if (!names.includes(value)) s.append(el('option', { value, text: value ? value + ' (assente)' : '(scegli)' }));
+    for (const n of names) s.append(el('option', { value: n, text: n }));
+    s.value = value;
+    return s;
+  }
+  const button = (k, text, label, onclick, disabled) =>
+    el('button', { class: 'secondario', 'data-k': k, 'aria-label': label, text, onclick, ...(disabled ? { disabled: '' } : {}) });
+
+  function renderGroups() {
+    $('vpnGruppi').tBodies[0].replaceChildren(...vpn.groups.map((g, i) => {
+      const f = VPN.groupFields(g.common);
+      const k = 'g:' + i + ':';
+      return el('tr', {},
+        cell('Nome', field(k + 'nome', 'nome', 'Nome del gruppo', g.name, () => {}, { onchange: (e) => renameGroup(i, e.target) })),
+        cell('Credenziali', VPN.needsCredentials(vpn, g) ? 'sì' : 'no'),
+        cell('mssfix', field(k + 'mssfix', 'mssfix', 'mssfix', f.mssfix, (v, t) => setGroupOption(i, 'mssfix', v, t), { inputmode: 'numeric' })),
+        cell('Cifrari', field(k + 'cifrari', 'cifrari', 'Cifrari', f.ciphers, (v, t) => setGroupOption(i, 'cifrari', v, t))),
+        cell('Profili', String(vpn.profiles.filter((p) => p.group === g.name).length)),
+        cell('Account', String(vpn.accounts.filter((a) => a.group === g.name).length)),
+        el('td', { class: 'comandi' }, button(k + 'togli', 'Togli', 'Togli il gruppo ' + g.name, () => removeGroup(i))));
+    }));
+  }
+  function renderProfiles() {
+    const n = vpn.profiles.length;
+    $('vpnProfili').tBodies[0].replaceChildren(...vpn.profiles.map((p, i) => {
+      const k = 'p:' + i + ':';
+      const set = (campo) => (v) => { p[campo] = v; vpnWrite(); };
+      return el('tr', {},
+        numCell('Profilo', i),
+        cell('Nome', field(k + 'nome', 'nome', 'Nome', p.name, set('name'))),
+        cell('Gruppo', groupSelect(k + 'gruppo', p.group, (v) => { p.group = v; vpnWrite(); vpnRender(); })),
+        cell('Host', field(k + 'host', 'host', 'Host', p.host, set('host'))),
+        cell('Porta', field(k + 'porta', 'porta', 'Porta', p.port, set('port'), { inputmode: 'numeric' })),
+        cell('IP di riserva (separati da spazi)', field(k + 'ips', 'ips', 'IP di riserva', p.ips, set('ips'))),
+        cell('verify-x509-name', field(k + 'x509', 'x509', 'verify-x509-name', p.x509, set('x509'))),
+        el('td', { class: 'comandi' },
+          button(k + 'su', '↑', 'Sposta su', () => moveProfile(i, -1), i === 0),
+          button(k + 'giu', '↓', 'Sposta giù', () => moveProfile(i, 1), i === n - 1),
+          button(k + 'togli', 'Togli', 'Togli il profilo', () => removeRow('profiles', i))));
+    }));
+  }
+  function renderAccounts() {
+    $('vpnAccount').tBodies[0].replaceChildren(...vpn.accounts.map((a, i) => {
+      const k = 'a:' + i + ':';
+      const pw = field(k + 'password', 'password', 'Password', a.password, (v) => { a.password = v; vpnWrite(); },
+        { type: 'password', autocomplete: 'new-password' });
+      const show = button(k + 'mostra', 'Mostra', 'Mostra la password', () => {
+        const hidden = pw.type === 'password';
+        pw.type = hidden ? 'text' : 'password';
+        show.textContent = hidden ? 'Nascondi' : 'Mostra';
+        show.setAttribute('aria-label', hidden ? 'Nascondi la password' : 'Mostra la password');
+      });
+      return el('tr', {},
+        numCell('Account', i),
+        cell('Gruppo', groupSelect(k + 'gruppo', a.group, (v) => { a.group = v; vpnWrite(); vpnRender(); })),
+        cell('Utente', field(k + 'utente', 'utente', 'Utente', a.user, (v) => { a.user = v; vpnWrite(); })),
+        cell('Password', el('div', { class: 'password' }, pw, show)),
+        el('td', { class: 'comandi' }, button(k + 'togli', 'Togli', 'Togli l\'account', () => removeRow('accounts', i))));
+    }));
+  }
+  // Ridisegna le tre tabelle; il focus torna sul controllo che lo aveva (o su focusKey).
+  function vpnRender(focusKey) {
+    const k = focusKey || (document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.k : null);
+    renderGroups(); renderProfiles(); renderAccounts();
+    vpnCheck();
+    const target = k && document.querySelector('[data-k="' + k + '"]');
+    if (target) target.focus();
+  }
+
+  const REASONS = {
+    'nome': 'nome vuoto', 'gruppo assente': 'scegli un gruppo esistente', 'host': 'host non valido',
+    'porta': 'porta da 1 a 65535', 'caratteri di controllo': 'caratteri non ammessi (tabulazioni o a capo)',
+    'utente o password vuoti': 'utente o password vuoti',
+  };
+  function invalidFields(reason, row, account) {
+    if (reason === 'caratteri di controllo') return account ? ['utente', 'password'] : ['nome', 'host', 'porta', 'ips', 'x509'];
+    if (reason === 'utente o password vuoti') return [row.user ? '' : 'utente', row.password ? '' : 'password'];
+    if (/IP di riserva/.test(reason)) return ['ips'];
+    if (reason === 'password che finisce con uno spazio') return ['password'];
+    return [{ 'nome': 'nome', 'gruppo assente': 'gruppo', 'host': 'host', 'porta': 'porta' }[reason]];
+  }
+  function markRows(table, rows, reasons, account) {
+    Array.from(table.tBodies[0].rows).forEach((tr, i) => {
+      if (i >= reasons.length) return;     // riga appena tolta dal modello: la tabella si ridisegna subito dopo
+      const bad = new Set(reasons[i].flatMap((r) => invalidFields(r, rows[i], account)));
+      tr.querySelectorAll('[data-campo]').forEach((e) => {
+        if (bad.has(e.dataset.campo)) e.setAttribute('aria-invalid', 'true'); else e.removeAttribute('aria-invalid');
+      });
+    });
+  }
+  function vpnCheck() {
+    const c = VPN.check(vpn);
+    markRows($('vpnProfili'), vpn.profiles, c.profiles, false);
+    markRows($('vpnAccount'), vpn.accounts, c.accounts, true);
+    const lines = (title, reasons) => reasons.flatMap((r, i) => r.length ? [title + ' ' + (i + 1) + ': ' + r.map((x) => REASONS[x] || x).join(', ') + '.'] : []);
+    $('vpnNotaProfili').textContent = lines('Profilo', c.profiles).join('\n');
+    $('vpnNotaAccount').textContent = lines('Account', c.accounts).join('\n');
+    $('vpnNotaGruppi').textContent = [...groupErrors.values()].join('\n');
+    // come leggerà il testo l'app, e quanto sarà lungo il testo cifrato (riempimento a 1 KiB, base64)
+    const bytes = new TextEncoder().encode(testo.value).length + 24;
+    const cipherChars = 4 * Math.ceil((Math.ceil(bytes / 1024) * 1024 + 28) / 3);
+    $('vpnRiepilogo').textContent = 'Come lo leggerà l\'app: ' + VPN.summary(VPN.parse(testo.value)) + '.'
+      + '\nTesto cifrato: circa ' + cipherChars + ' caratteri su ' + TEXT_MAX + ' al massimo.'
+      + (vpnDropped.length ? '\nRighe vpn.* che l\'app scarta, tolte alla prima modifica: ' + vpnDropped.join('; ') + '.' : '');
+  }
+
+  function setGroupOption(i, campo, v, input) {
+    const g = vpn.groups[i];
+    const r = campo === 'mssfix' ? VPN.setMssfix(g.common, v) : VPN.setCiphers(g.common, v);
+    if (r.error) {
+      groupErrors.set(g.name + ':' + campo, 'Gruppo ' + g.name + ', ' + r.error + ': non applicato.');
+      input.setAttribute('aria-invalid', 'true');
+      vpnCheck();
+      return;
+    }
+    groupErrors.delete(g.name + ':' + campo);
+    input.removeAttribute('aria-invalid');
+    g.common = r.common;
+    vpnWrite();
+  }
+  function renameGroup(i, input) {
+    const g = vpn.groups[i];
+    const v = input.value.trim();
+    if (v === g.name) return;
+    let why = null;
+    if (!VPN.GROUP_NAME.test(v)) why = 'solo lettere senza accenti, cifre, - e _, al massimo 40';
+    else if (vpn.groups.some((x, j) => j !== i && x.name === v)) why = 'c\'è già un gruppo con questo nome';
+    if (why) { input.value = g.name; say('Nome del gruppo non cambiato: ' + why + '.', 'errore'); return; }
+    for (const p of vpn.profiles) if (p.group === g.name) p.group = v;
+    for (const a of vpn.accounts) if (a.group === g.name) a.group = v;
+    for (const campo of ['mssfix', 'cifrari']) groupErrors.delete(g.name + ':' + campo);
+    g.name = v;
+    vpnWrite();
+    vpnRender();
+  }
+  function removeGroup(i) {
+    const g = vpn.groups[i];
+    const np = vpn.profiles.filter((p) => p.group === g.name).length;
+    const na = vpn.accounts.filter((a) => a.group === g.name).length;
+    if (!confirm('Togliere il gruppo ' + g.name + ' con i suoi ' + np + ' profili e ' + na + ' account?')) return;
+    vpn.profiles = vpn.profiles.filter((p) => p.group !== g.name);
+    vpn.accounts = vpn.accounts.filter((a) => a.group !== g.name);
+    vpn.groups.splice(i, 1);
+    for (const campo of ['mssfix', 'cifrari']) groupErrors.delete(g.name + ':' + campo);
+    vpnWrite();
+    vpnRender();
+  }
+  function moveProfile(i, d) {
+    const j = i + d;
+    if (j < 0 || j >= vpn.profiles.length) return;
+    [vpn.profiles[i], vpn.profiles[j]] = [vpn.profiles[j], vpn.profiles[i]];
+    vpnWrite();
+    // il focus segue il profilo spostato; arrivato in cima o in fondo passa all'altra freccia
+    const atEnd = d < 0 ? j === 0 : j === vpn.profiles.length - 1;
+    vpnRender('p:' + j + ':' + ((d < 0) !== atEnd ? 'su' : 'giu'));
+  }
+  function removeRow(list, i) {
+    const r = vpn[list][i];
+    const what = list === 'profiles' ? 'il profilo ' + (r.name || (i + 1)) : 'l\'account ' + (r.user || (i + 1));
+    if (!confirm('Togliere ' + what + '?')) return;
+    vpn[list].splice(i, 1);
+    vpnWrite();
+    vpnRender();
+  }
+  $('vpnNuovoProfilo').addEventListener('click', () => {
+    vpn.profiles.push({ name: '', group: vpn.groups.length ? vpn.groups[0].name : '', host: '', port: '1194', ips: '', x509: '' });
+    vpnWrite();
+    vpnRender('p:' + (vpn.profiles.length - 1) + ':nome');
+  });
+  $('vpnNuovoAccount').addEventListener('click', () => {
+    vpn.accounts.push({ group: vpn.groups.length ? vpn.groups[0].name : '', user: '', password: '' });
+    vpnWrite();
+    vpnRender('a:' + (vpn.accounts.length - 1) + ':utente');
+  });
+  $('vpnImporta').addEventListener('click', () => run(async () => {
+    if (!vpn) throw new Error('Decifra prima il testo nella scheda Testo.');
+    const list = Array.from($('vpnFile').files);
+    if (!list.length) throw new Error('Scegli uno o più file .ovpn, uno zip o un account_<gruppo>.txt.');
+    const files = [];
+    for (const f of list) {
+      if (f.size > 20 * 1048576) throw new Error(f.name + ': file troppo grande.');
+      files.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
+    }
+    const draft = structuredClone(vpn);       // un errore a metà non tocca il modulo
+    const rep = await VPN.importFiles(draft, files);
+    vpn = draft;
+    $('vpnFile').value = '';
+    vpnWrite();
+    vpnRender();
+    say(VPN.describe(rep).join('\n') + '\nControlla i profili, poi torna su Testo e premi Cifra.', 'ok');
+  }));
 })();
 </script>
 </body>
