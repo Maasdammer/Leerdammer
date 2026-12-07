@@ -105,6 +105,9 @@
     <div id="vpnModulo" hidden>
       <label for="vpnFile">Importa profili .ovpn o .zip (si aprono qui, nessun invio)</label>
       <input id="vpnFile" type="file" accept=".ovpn,.zip,.txt" multiple>
+      <div class="riga">
+        <label class="piccolo"><input id="vpnSoloPrimo" type="checkbox"> file con più remote: tieni solo il primo</label>
+      </div>
       <div class="riga"><button id="vpnImporta">Importa</button></div>
       <p id="vpnRiepilogo" class="nota" role="status"></p>
 
@@ -117,7 +120,7 @@
 
       <h2>Profili</h2>
       <table id="vpnProfili" class="vpn">
-        <thead><tr><th class="num">#</th><th>Nome</th><th>Gruppo</th><th>Host</th><th>Porta</th><th>IP di riserva</th><th>verify-x509-name</th><th></th></tr></thead>
+        <thead><tr><th class="num">#</th><th>Nome</th><th>Gruppo</th><th>Host</th><th>Porta</th><th>Protocollo</th><th>IP di riserva</th><th>verify-x509-name</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <div class="riga"><button id="vpnNuovoProfilo" class="secondario">Aggiungi profilo</button></div>
@@ -384,7 +387,7 @@ const NC = (() => {
 // apre nel browser con DecompressionStream). Le regole di lettura sono quelle dell'app (RemoteConfig.parse, VpnConfig,
 // OvpnText.sanitize): la parità si prova con pagina/vettori-vpn.mjs e VpnPageParityTest, il resto con prova-vpn.mjs.
 //   vpn.g.<gruppo>=<base64 della parte comune>
-//   vpn.p.<n>=<nome>|<gruppo>|<host>|<porta>|udp|<IP di riserva separati da spazi>|<verify-x509-name>
+//   vpn.p.<n>=<nome>|<gruppo>|<host>|<porta>|udp o tcp|<IP di riserva separati da spazi>|<verify-x509-name>
 //   vpn.a.<n>=<gruppo>|<utente>|<password>
 const VPN = (() => {
   const PREFIX = 'vpn.';
@@ -468,18 +471,65 @@ const VPN = (() => {
   }
   function indexOf(key) { return parseInt(key.slice(key.lastIndexOf('.') + 1), 10); }
 
-  // --- Pulizia della parte comune: come OvpnText.sanitize ---
+  // --- Pulizia della parte comune: come OvpnText.sanitize, a elenco bianco (FASE7 §10.2 punto 2) ---
+  // Blocchi in linea ammessi; le stesse direttive su una riga sola puntano a un file che OpenVPN 3 non legge.
   const ALLOWED_BLOCKS = new Set(['ca', 'cert', 'key', 'tls-auth', 'tls-crypt', 'tls-crypt-v2', 'extra-certs']);
-  const DENIED = new Set([
-    'remote', 'remote-random', 'remote-random-hostname', 'verify-x509-name', 'config',
-    'comp-lzo', 'compress', 'comp-noadapt', 'fragment', 'secret', 'pkcs12',
-    'sndbuf', 'rcvbuf', 'pull-filter', 'fast-io', 'reneg-bytes', 'persist-remote-ip', 'auth-nocache',
-    'up', 'down', 'route-up', 'route-pre-down', 'ipchange', 'tls-verify', 'client-connect', 'client-disconnect',
-    'learn-address', 'auth-user-pass-verify', 'script-security', 'plugin',
-    'management', 'management-hold', 'management-query-passwords', 'management-client', 'log', 'log-append',
-    'status', 'syslog', 'daemon', 'writepid', 'cd', 'chroot', 'user', 'group', 'askpass',
-    'http-proxy', 'http-proxy-option', 'http-proxy-user-pass', 'socks-proxy',
+  // Direttive ammesse fuori dai blocchi, stesso elenco di OvpnText.ACCEPTED (parità nei vettori). Il resto si toglie:
+  // per OpenVPN 3 un'opzione sconosciuta, solo del server o solo spinta è fatale.
+  const ACCEPTED = new Set([
+    // lette da OpenVPN 3: modo e trasporto
+    'client', 'tls-client', 'pull', 'dev', 'dev-type', 'proto', 'port', 'nobind', 'float',
+    // TLS e certificati
+    'key-direction', 'key-method', 'remote-cert-tls', 'remote-cert-ku', 'remote-cert-eku', 'ns-cert-type',
+    'peer-fingerprint', 'client-cert-not-required', 'tls-cipher', 'tls-ciphersuites', 'tls-groups', 'tls-version-min',
+    'tls-cert-profile',
+    // canale dati
+    'cipher', 'data-ciphers', 'ncp-ciphers', 'auth',
+    // compressione (Roberto, 06/12, §7): la riga resta perché l'incapsulamento sia quello che il server si aspetta; il
+    // motore dell'app (asym) decomprime ciò che arriva e non comprime mai in uscita
+    'comp-lzo', 'compress',
+    // tempi
+    'reneg-sec', 'hand-window', 'tran-window', 'tls-timeout', 'keepalive', 'ping', 'ping-restart',
+    'server-poll-timeout',
+    // rete del tunnel (le rotte vere le decide l'app)
+    'mssfix', 'tun-mtu', 'redirect-gateway', 'redirect-private', 'route', 'route-ipv6', 'route-metric', 'dhcp-option',
+    'dns', 'block-ipv6', 'block-outside-dns',
+    // variabili (tranne PUSH_PEER_INFO: manderebbe al server l'indirizzo hardware, come push-peer-info)
+    'setenv',
+    // innocue: OpenVPN 3 le ignora, frequenti nei profili
+    'persist-key', 'persist-tun', 'resolv-retry', 'connect-retry', 'connect-retry-max', 'connect-timeout',
+    'explicit-exit-notify', 'auth-retry', 'verb', 'mute', 'mute-replay-warnings', 'replay-window', 'tun-ipv6',
+    'ecdh-curve', 'data-ciphers-fallback', 'allow-compression', 'link-mtu', 'tun-mtu-extra', 'route-delay',
+    'route-method', 'ip-win32',
   ]);
+  // Forma di un nome di opzione: solo questi compaiono tra le tolte, il resto è "riga non valida".
+  const OPTION_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+  // Tolte che non servono come avviso all'import: finiscono nella riga del profilo o negli account (i remote dei blocchi
+  // <connection> diventano profili, §10.2 punto 4; remote-random si ignora: l'ordine lo decide la sonda).
+  const MOVED = new Set(['remote', 'remote-random', 'remote-random-hostname', 'verify-x509-name', '<auth-user-pass>', '<connection>']);
+  // Rifiuti (§10.2 punto 3, come OvpnText.REFUSING): blocchi e direttive che rendono il gruppo non utilizzabile. Restano
+  // nella parte comune ripulita, così il rifiuto non si perde riscrivendo il gruppo; all'import il file si salta.
+  const REFUSING = new Map([['pkcs12', 'pkcs12'], ['secret', 'secret'], ['static-challenge', 'static-challenge'], ['fragment', 'fragment']]);
+  // Cifrari del canale dati che OpenVPN 3 usa (senza il modulo legacy: niente BF-CBC, DES, 3DES). Un cipher a 64 bit da
+  // solo non si rifiuta (con un server che negozia il cifrario arriva dal server); solo una lista senza nessuno di questi.
+  const USABLE_DATA_CIPHERS = new Set(['AES-128-CBC', 'AES-192-CBC', 'AES-256-CBC', 'AES-128-GCM', 'AES-192-GCM', 'AES-256-GCM', 'CHACHA20-POLY1305']);
+  const REFUSED_PASSWORD_KEY = 'chiave privata con password';
+  const REFUSED_CIPHERS = 'data-ciphers senza cifrari supportati';
+  const REFUSED_TAP = 'dev tap';
+  // Spiegazione dei motivi nella pagina (esito dell'import e modulo); l'app scrive nel log solo il motivo.
+  const REFUSED_HELP = {
+    'pkcs12': 'certificato in formato pkcs12, che OpenVPN 3 non legge (servono i blocchi <cert> e <key>)',
+    'secret': 'chiave statica (secret), che OpenVPN 3 non supporta',
+    'static-challenge': 'chiede un codice a ogni connessione (static-challenge, 2FA), che l\'app non può inserire',
+    'fragment': 'fragment, che OpenVPN 3 non supporta',
+    [REFUSED_PASSWORD_KEY]: 'chiave privata protetta da password, che l\'app non può chiedere (serve la chiave senza password)',
+    [REFUSED_CIPHERS]: 'data-ciphers elenca solo cifrari che OpenVPN 3 non usa (BF-CBC, DES, 3DES o sconosciuti)',
+    [REFUSED_TAP]: 'modalità TAP, che OpenVPN 3 non supporta',
+  };
+  function explainRefused(list) { return list.map((r) => REFUSED_HELP[r] || r).join('; '); }
+  function isEncryptedKeyLine(l) {
+    return l.startsWith('-----BEGIN ENCRYPTED PRIVATE KEY-----') || (l.slice(0, 10).toLowerCase() === 'proc-type:' && l.toUpperCase().includes('ENCRYPTED'));
+  }
   const OPEN_TAG = /^<([A-Za-z0-9-]+)>$/;
   function optionName(line) { return line.split(' ')[0].split('\t')[0].replace(/^--/, '').toLowerCase(); }
   function closeOf(lines, from, tag) {
@@ -491,6 +541,10 @@ const VPN = (() => {
     const out = [];
     const removed = [];
     const drop = (r) => { if (!removed.includes(r)) removed.push(r); };
+    const refused = [];
+    const refuse = (r) => { if (!refused.includes(r)) refused.push(r); };
+    // ultimo valore come OptionList.get_ptr di OpenVPN 3 (vale l'ultima riga)
+    let dataCiphers = null, ncpCiphers = null, devType = null, dev = null;
     let needsCredentials = false;
     const lines = text.split('\n').map((l) => trim(l.replace(/\r+$/, '')));
     let i = 0;
@@ -502,10 +556,13 @@ const VPN = (() => {
         const tag = open[1].toLowerCase();
         const end = closeOf(lines, i, tag);
         if (end < 0) { drop('<' + tag + '> senza chiusura'); break; }
-        if (ALLOWED_BLOCKS.has(tag)) {
+        const refusing = REFUSING.get(tag);
+        if (ALLOWED_BLOCKS.has(tag) || refusing) {
           out.push('<' + tag + '>');
           for (let j = i; j < end; j++) if (lines[j]) out.push(lines[j]);
           out.push('</' + tag + '>');
+          if (refusing) refuse(refusing);
+          if (tag === 'key' && lines.slice(i, end).some(isEncryptedKeyLine)) refuse(REFUSED_PASSWORD_KEY);
         } else {
           drop('<' + tag + '>');
           // credenziali in linea: i valori si tolgono, ma il gruppo le chiede come con la direttiva
@@ -515,15 +572,38 @@ const VPN = (() => {
         continue;
       }
       if (line[0] === '<') { drop('tag isolato'); continue; }
+      const token = line.split(' ')[0].split('\t')[0];
       const name = optionName(line);
+      const arg = trim(line.slice(token.length)).split(' ')[0].split('\t')[0];
       if (name === 'auth-user-pass') { if (!needsCredentials) out.push('auth-user-pass'); needsCredentials = true; }
-      else if (DENIED.has(name)) drop(name);
-      else out.push(line);
+      // la riga resta (anche pkcs12 e secret su file): il rifiuto deve sopravvivere alla riscrittura
+      else if (REFUSING.has(name)) { out.push(name + line.slice(token.length)); refuse(REFUSING.get(name)); }
+      else if (ALLOWED_BLOCKS.has(name)) drop(name + ' su file');
+      else if (name === 'setenv' && arg.toUpperCase() === 'PUSH_PEER_INFO') drop('setenv PUSH_PEER_INFO');
+      // nome scritto come lo vuole OpenVPN 3: minuscolo e senza "--"
+      else if (ACCEPTED.has(name)) {
+        out.push(name + line.slice(token.length));
+        if (name === 'data-ciphers') dataCiphers = arg;
+        else if (name === 'ncp-ciphers') ncpCiphers = arg;
+        else if (name === 'dev-type') devType = arg;
+        else if (name === 'dev') dev = arg;
+      }
+      else if (OPTION_NAME.test(name)) drop(name);
+      else drop('riga non valida');
     }
-    return { text: out.map((l) => l + '\n').join(''), needsCredentials, removed };
+    // lista dei cifrari come la legge la patch di OpenVPN 3: data-ciphers, altrimenti ncp-ciphers; "?" tolto, maiuscole libere
+    const list = (dataCiphers ?? ncpCiphers);
+    const names = list === null ? [] : list.split(':').map((n) => (n.startsWith('?') ? n.slice(1) : n).toUpperCase()).filter((n) => n);
+    if (names.length && !names.some((n) => USABLE_DATA_CIPHERS.has(n))) refuse(REFUSED_CIPHERS);
+    // OpenVPN 3: dev-type, altrimenti dev; "tap…" → "TAP mode is not supported"
+    const devValue = devType ?? dev;
+    if (devValue !== null && devValue.toLowerCase().startsWith('tap')) refuse(REFUSED_TAP);
+    return { text: out.map((l) => l + '\n').join(''), needsCredentials, removed, refused };
   }
 
   // --- Lettura delle righe come l'app (VpnConfig.parse) ---
+  const PROTOS = ['udp', 'tcp'];
+  const BAD_PROTO = 'protocollo diverso da udp e tcp';
   function profileOf(key, value, groups, rejected) {
     const f = fields(value);
     const no = (why) => { rejected.push(key + ': ' + why); return null; };
@@ -537,12 +617,14 @@ const VPN = (() => {
     if (!isHost(host)) return no('host');
     const port = toInt(trim(f[3]));
     if (port == null || port < 1 || port > 65535) return no('porta');
-    if (trim(f[4]).toLowerCase() !== 'udp') return no('protocollo diverso da udp');
+    // §10.2 punto 4: udp (righe già pubblicate) o tcp, maiuscole libere
+    const proto = trim(f[4]).toLowerCase();
+    if (!PROTOS.includes(proto)) return no(BAD_PROTO);
     const ips = trim(f.length > 5 ? f[5] : '').split(JAVA_SPACES).filter((s) => s);
     const good = ips.filter(isIp);
     if (good.length !== ips.length) rejected.push(key + ': ' + (ips.length - good.length) + ' IP di riserva non validi');
     const x509 = f.length > 6 ? trim(f[6]) : '';
-    return { n: indexOf(key), name, group, host, port, ips: good, x509: x509 || null };
+    return { n: indexOf(key), name, group, host, port, proto, ips: good, x509: x509 || null };
   }
   function accountOf(key, value, groups, rejected) {
     const f = fields(value);
@@ -561,7 +643,7 @@ const VPN = (() => {
     if (!bytes) return 'base64';
     const clean = sanitize(keepBom.decode(bytes));
     if (!trim(clean.text)) return 'parte comune vuota';
-    return { name: id, common: clean.text, needsCredentials: clean.needsCredentials };
+    return { name: id, common: clean.text, needsCredentials: clean.needsCredentials, removed: clean.removed, refused: clean.refused };
   }
 
   // Ciò che l'app ricava dal testo: gruppi, profili e account validi in ordine di n, righe scartate ("chiave: motivo").
@@ -591,17 +673,21 @@ const VPN = (() => {
     }
     const usable = profiles.filter((p) => {
       const g = groups.get(p.group);
-      return g && (!g.needsCredentials || accounts.some((a) => a.group === p.group));
+      return g && !g.refused.length && (!g.needsCredentials || accounts.some((a) => a.group === p.group));
     }).map((p) => p.n);
     return { groups: [...groups.values()], profiles, accounts, rejected, usable };
   }
   // Come VpnConfig.summary: la riga che l'app scrive nel log.
   function summary(c) {
+    const cleaned = c.groups.filter((g) => g.removed.length);
+    const refused = c.groups.filter((g) => g.refused.length);
     return c.groups.length + ' gruppi, ' + c.profiles.length + ' profili (' + c.usable.length + ' utilizzabili), '
-      + c.accounts.length + ' account' + (c.rejected.length ? ', scartate: ' + c.rejected.join('; ') : '');
+      + c.accounts.length + ' account' + (c.rejected.length ? ', scartate: ' + c.rejected.join('; ') : '')
+      + (cleaned.length ? ', tolte: ' + cleaned.map((g) => g.name + ' (' + g.removed.join(', ') + ')').join('; ') : '')
+      + (refused.length ? ', non utilizzabili: ' + refused.map((g) => g.name + ' (' + g.refused.join(', ') + ')').join('; ') : '');
   }
 
-  // --- Modulo: modello { groups: [{name, common}], profiles: [{name, group, host, port, ips, x509}], accounts:
+  // --- Modulo: modello { groups: [{name, common}], profiles: [{name, group, host, port, proto, ips, x509}], accounts:
   // [{group, user, password}] }, tutto testo. Si legge dal testo all'apertura della scheda e si riscrive a ogni modifica.
   function load(text) {
     const dropped = [];
@@ -616,9 +702,9 @@ const VPN = (() => {
       else if (kind === 'p') {
         const f = fields(value);
         if (f.length < 5 || f.length > 7) dropped.push(key + ': campi');
-        else if (trim(f[4]).toLowerCase() !== 'udp') dropped.push(key + ': protocollo diverso da udp');
+        else if (!PROTOS.includes(trim(f[4]).toLowerCase())) dropped.push(key + ': ' + BAD_PROTO);
         else P.push({ n: indexOf(key), name: trim(f[0]), group: trim(f[1]), host: trim(f[2]), port: trim(f[3]),
-          ips: trim(f[5] || '').split(JAVA_SPACES).filter((s) => s).join(' '), x509: trim(f[6] || '') });
+          proto: trim(f[4]).toLowerCase(), ips: trim(f[5] || '').split(JAVA_SPACES).filter((s) => s).join(' '), x509: trim(f[6] || '') });
       } else if (kind === 'a') {
         const f = fields(value);
         if (f.length !== 3) dropped.push(key + ': campi');
@@ -631,7 +717,7 @@ const VPN = (() => {
   }
   function profileValue(p) {
     const ips = trim(p.ips).split(/\s+/).filter((s) => s).join(' ');
-    return [trim(p.name), trim(p.group), trim(p.host), trim(p.port), 'udp', ips, trim(p.x509)].map(encodeField).join('|');
+    return [trim(p.name), trim(p.group), trim(p.host), trim(p.port), p.proto || 'udp', ips, trim(p.x509)].map(encodeField).join('|');
   }
   function accountValue(a) { return [trim(a.group), a.user, a.password].map(encodeField).join('|'); }
   // Il gruppo chiede le credenziali: auth-user-pass (direttiva o blocco in linea) o almeno un account nel modulo.
@@ -739,6 +825,16 @@ const VPN = (() => {
     return t;
   }
 
+  // cipher (l'ultima riga, come OpenVPN 3) che OpenVPN 3 non usa, senza data-ciphers né ncp-ciphers: il profilo si accetta
+  // (Roberto, 06/12), ma all'import si dice che serve un server che negozia. Restituisce il nome o null.
+  function weakCipher(common) {
+    const opts = topOptions(common.split('\n'));
+    if (opts.some((o) => o.name === 'data-ciphers' || o.name === 'ncp-ciphers')) return null;
+    const c = opts.filter((o) => o.name === 'cipher').pop();
+    const name = c ? c.args.split(/[ \t]/)[0] : '';
+    return name && !USABLE_DATA_CIPHERS.has(name.toUpperCase()) ? name : null;
+  }
+
   // --- Import .ovpn / zip ---
   const MAX_FILE = 1048576, MAX_ZIP = 20 * 1048576, MAX_ENTRIES = 2000;
   function baseName(p) { return p.replace(/\\/g, '/').split('/').pop(); }
@@ -840,11 +936,20 @@ const VPN = (() => {
     return { items, notes };
   }
 
-  // Dati del .ovpn che non stanno nella parte comune: indirizzo, verify-x509-name, gruppo del mod, credenziali in linea.
+  // Protocollo di una riga remote o proto: udp, udp4, udp6 → udp; tcp, tcp4, tcp6 (anche "-client") → tcp; altro → null.
+  function protoOf(s) {
+    const p = s.toLowerCase();
+    return /^udp[46]?$/.test(p) ? 'udp' : /^tcp[46]?(-client)?$/.test(p) ? 'tcp' : null;
+  }
+  const PORT = /^[0-9]{1,5}$/;
+  // Dati del .ovpn che non stanno nella parte comune: indirizzi, verify-x509-name, gruppo del mod, credenziali in linea.
+  // §10.2 punto 4: ogni riga remote, anche dentro un blocco <connection> (con porta e proto del blocco), è un indirizzo
+  // { host, port, proto }; vale prima ciò che è scritto nella riga remote, poi il blocco, poi le righe port/proto del
+  // file, infine 1194 e udp. Remote ripetuti (stesso host, porta e protocollo) contati una volta.
   function readOvpn(text) {
     const raw = text.split('\n').map((l) => l.replace(/\r+$/, ''));
     const lines = raw.map(trim);
-    const remotes = [];
+    const found = [];
     let port = null, proto = null, x509 = '', tag = null, user = null, password = null;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -862,26 +967,43 @@ const VPN = (() => {
         if (t === 'auth-user-pass') {
           const cred = raw.slice(i + 1, end).filter((l) => trim(l));
           if (cred.length >= 2) { user = cred[0]; password = cred[1]; }
+        } else if (t === 'connection') {
+          let blockPort = null, blockProto = null;
+          const blockRemotes = [];
+          for (let j = i + 1; j < end; j++) {
+            const l = lines[j];
+            if (!l || l[0] === '#' || l[0] === ';') continue;
+            const n = optionName(l), a = l.split(/[ \t]+/).slice(1);
+            if (n === 'remote' && a.length) blockRemotes.push(a);
+            else if ((n === 'port' || n === 'rport') && a.length) blockPort = a[0];
+            else if (n === 'proto' && a.length) blockProto = a[0];
+          }
+          for (const a of blockRemotes) found.push({ args: a, port: blockPort, proto: blockProto });
         }
         i = end;
         continue;
       }
       const name = optionName(line);
       const args = line.split(/[ \t]+/).slice(1);
-      if (name === 'remote' && args.length) remotes.push(args);
-      else if (name === 'port' && args.length) port = args[0];
-      else if (name === 'proto' && args.length) proto = args[0].toLowerCase();
+      if (name === 'remote' && args.length) found.push({ args, port: null, proto: null });
+      else if ((name === 'port' || name === 'rport') && args.length) port = args[0];
+      else if (name === 'proto' && args.length) proto = args[0];
       else if (name === 'verify-x509-name') x509 = trim(line.slice(line.split(/[ \t]/)[0].length));
     }
-    if (!remotes.length) return { error: 'nessuna riga remote, saltato' };
-    const [host, rport, rproto] = remotes[0];
-    const p = (rproto || proto || 'udp').toLowerCase();
-    if (!p.startsWith('udp')) return { error: 'profilo ' + p + ': solo UDP, saltato' };
-    if (!isHost(host)) return { error: 'host non valido, saltato' };
-    const portStr = rport && /^[0-9]{1,5}$/.test(rport) ? rport : (port && /^[0-9]{1,5}$/.test(port) ? port : '1194');
-    // righe remote successive con un IP: IP di riserva (P2)
-    const ips = remotes.slice(1).map((r) => r[0]).filter((h) => isIp(h) && h !== host);
-    return { host, port: portStr, ips: [...new Set(ips)], x509, tag, user, password, extraRemotes: remotes.length - 1 };
+    if (!found.length) return { error: 'nessuna riga remote, saltato' };
+    const remotes = [], skipped = [];
+    found.forEach((f, k) => {
+      const [host, rport, rproto] = f.args;
+      const written = rproto || f.proto || proto || 'udp';
+      const p = protoOf(written);
+      if (!p) { skipped.push('remote ' + (k + 1) + ' con protocollo ' + written + ' non gestito'); return; }
+      if (!isHost(host)) { skipped.push('remote ' + (k + 1) + ' con host non valido'); return; }
+      const portStr = PORT.test(rport || '') ? rport : PORT.test(f.port || '') ? f.port : PORT.test(port || '') ? port : '1194';
+      const lower = host.toLowerCase();
+      if (!remotes.some((r) => r.host.toLowerCase() === lower && r.port === portStr && r.proto === p)) remotes.push({ host, port: portStr, proto: p });
+    });
+    if (!remotes.length) return { error: skipped.join(', ') + ', saltato' };
+    return { remotes, skipped, x509, tag, user, password };
   }
   function cleanGroupName(s) {
     const t = s.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 36);
@@ -923,40 +1045,95 @@ const VPN = (() => {
     else if (a.password !== password) { a.password = password; rep.accountsChanged++; }
   }
 
-  // Import nel modello: gruppi per parte comune (uguale → stesso gruppo), profili nuovi in fondo (stesso gruppo, host e
-  // porta → già presente), credenziali in linea e account_<gruppo>.txt del mod ("peso utente password", peso ignorato).
-  async function importFiles(model, files) {
+  // Parte comune senza le righe proto: il protocollo sta nella riga del profilo e in OpenVPN 3 quello della riga remote
+  // vale sul proto del file, quindi i file UDP e TCP di uno stesso provider finiscono nello stesso gruppo.
+  function withoutProto(common) { return setOption(common, 'proto', null); }
+  // File con più remote nell'esito dell'import: uno per riga fino a 5, poi il conteggio degli altri.
+  const MULTI_LISTED = 5;
+
+  // Import nel modello: gruppi per parte comune (uguale, righe proto a parte → stesso gruppo), profili nuovi in fondo
+  // (stesso gruppo, host, porta e protocollo → già presente), credenziali in linea e account_<gruppo>.txt del mod ("peso
+  // utente password", peso ignorato). §10.2 punto 4: ogni remote del file è un profilo ("Nome", "Nome #2", …); con
+  // opts.onlyFirst solo il primo, con gli IP degli altri (stessa porta e protocollo) come IP di riserva.
+  async function importFiles(model, files, opts = {}) {
+    const onlyFirst = !!opts.onlyFirst;
     const { items, notes } = await expand(files);
-    const rep = { groupsNew: [], profilesNew: 0, profilesSame: 0, accountsNew: 0, accountsChanged: 0, notes };
+    const rep = { groupsNew: [], profilesNew: 0, profilesSame: 0, accountsNew: 0, accountsChanged: 0, notes, tcpNew: 0, multi: [] };
     const byTag = new Map();
+    const removedBy = new Map();   // gruppo → direttive tolte dalla pulizia (avviso nell'esito)
+    const weakBy = new Map();      // gruppo → cipher a 64 bit senza lista (informazione nell'esito)
     const accountFiles = [];
     for (const it of items) {
       const base = baseName(it.path);
       if (ACCOUNT_FILE.test(base)) { accountFiles.push(it); continue; }
       const r = readOvpn(it.text);
       if (r.error) { rep.notes.push(base + ': ' + r.error + '.'); continue; }
-      const common = enrich(sanitize(it.text).text);
+      const clean = sanitize(it.text);
+      // rifiuti chiari (§10.2 punto 3): il file non entra nel modulo, il motivo va nell'esito
+      if (clean.refused.length) { rep.notes.push(base + ': ' + explainRefused(clean.refused) + ', saltato.'); continue; }
+      const common = enrich(clean.text);
       const wantedName = groupNameFor(r.tag, it.path);
-      let g = model.groups.find((x) => x.common === common);
+      const key = withoutProto(common);
+      let g = model.groups.find((x) => withoutProto(x.common) === key);
       if (!g) {
         const name = unique(wantedName, (n) => model.groups.some((x) => x.name === n));
         g = { name, common };
         model.groups.push(g);
         rep.groupsNew.push(name + (name !== wantedName ? ' (parte comune diversa da ' + wantedName + ')' : ''));
       }
+      if (!removedBy.has(g.name)) removedBy.set(g.name, new Set());
+      for (const x of clean.removed) if (!MOVED.has(x)) removedBy.get(g.name).add(x);
+      const weak = weakCipher(common);
+      if (weak) weakBy.set(g.name, weak);
       // account_<nome>.txt vale per i gruppi nati da quel nome (#nst-pool o nome del file), anche zoog-2
       if (!byTag.has(wantedName)) byTag.set(wantedName, new Set());
       byTag.get(wantedName).add(g.name);
-      const same = model.profiles.find((p) => p.group === g.name && p.host.toLowerCase() === r.host.toLowerCase() && trim(p.port) === r.port);
-      if (same) rep.profilesSame++;
-      else {
-        const stem = trim(base.replace(/\.ovpn$/i, '')) || 'Profilo';
-        const name = unique(stem, (n) => model.profiles.some((p) => p.name === n));
-        model.profiles.push({ name, group: g.name, host: r.host, port: r.port, ips: r.ips.join(' '), x509: r.x509 });
+      if (r.skipped.length) rep.notes.push(base + ': ' + r.skipped.join(', ') + ', ignorati.');
+      const first = r.remotes[0];
+      const list = onlyFirst
+        ? [{ ...first, ips: [...new Set(r.remotes.slice(1)
+          .filter((x) => isIp(x.host) && x.port === first.port && x.proto === first.proto).map((x) => x.host))] }]
+        : r.remotes.map((x) => ({ ...x, ips: [] }));
+      const stem = trim(base.replace(/\.ovpn$/i, '')) || 'Profilo';
+      const added = [];
+      list.forEach((x, k) => {
+        const lower = x.host.toLowerCase();
+        const same = model.profiles.find((p) => p.group === g.name && p.host.toLowerCase() === lower && trim(p.port) === x.port
+          && (p.proto || 'udp') === x.proto);
+        if (same) { rep.profilesSame++; return; }
+        const name = unique(k ? stem + ' #' + (k + 1) : stem, (n) => model.profiles.some((p) => p.name === n));
+        model.profiles.push({ name, group: g.name, host: x.host, port: x.port, proto: x.proto, ips: x.ips.join(' '), x509: r.x509 });
+        added.push(name);
         rep.profilesNew++;
-      }
-      if (r.extraRemotes) rep.notes.push(base + ': ' + (r.extraRemotes + 1) + ' righe remote, usata la prima' + (r.ips.length ? ' (gli IP delle altre come riserva)' : '') + '.');
+        if (x.proto === 'tcp') rep.tcpNew++;
+      });
+      if (r.remotes.length > 1) rep.multi.push({ file: base, remotes: r.remotes.length, added, ips: onlyFirst ? list[0].ips.length : 0 });
       if (r.user !== null) addAccount(model, g.name, r.user, r.password, rep);
+    }
+    // §10.2 punto 4: file con più remote (uno per riga fino a MULTI_LISTED) e profili TCP, come informazione
+    for (const m of rep.multi.slice(0, MULTI_LISTED)) {
+      rep.notes.push(m.file + ': ' + m.remotes + ' remote → ' + (onlyFirst
+        ? 'tenuto solo il primo' + (m.ips ? ' (' + (m.ips === 1 ? '1 IP degli altri come riserva' : m.ips + ' IP degli altri come riserva') + ')' : '')
+        : m.remotes + ' profili') + (m.added.length ? ': ' + m.added.join(', ') : ', già presenti') + '.');
+    }
+    if (rep.multi.length > MULTI_LISTED) {
+      const rest = rep.multi.slice(MULTI_LISTED);
+      rep.notes.push('Altri ' + rest.length + ' file con più remote → ' + rest.reduce((n, m) => n + m.added.length, 0) + ' profili nuovi.');
+    }
+    if (rep.multi.length && !onlyFirst) {
+      rep.notes.push('Per un solo profilo per file spunta "file con più remote: tieni solo il primo" prima di importare.');
+    }
+    if (rep.tcpNew) {
+      rep.notes.push((rep.tcpNew === 1 ? '1 profilo TCP: l\'app lo prova' : rep.tcpNew + ' profili TCP: l\'app li prova') + ' dopo i profili UDP'
+        + ' (più veloci per lo streaming), quando gli UDP non rispondono.');
+    }
+    for (const [name, set] of removedBy) {
+      if (set.size) rep.notes.push('Gruppo ' + name + ': ' + (set.size === 1 ? 'tolta 1 direttiva che' : 'tolte ' + set.size + ' direttive che')
+        + ' l\'app non usa o non ammette: ' + [...set].join(', ') + '.');
+    }
+    for (const [name, cipher] of weakBy) {
+      rep.notes.push('Gruppo ' + name + ': cipher ' + cipher + ' senza data-ciphers, che OpenVPN 3 non usa: funziona solo se il server'
+        + ' negozia il cifrario (OpenVPN 2.4 o successivo).');
     }
     for (const it of accountFiles) {
       const base = baseName(it.path);
@@ -983,8 +1160,27 @@ const VPN = (() => {
       + ', ' + (rep.groupsNew.length ? 'gruppi nuovi: ' + rep.groupsNew.join(', ') : 'nessun gruppo nuovo') + '.', ...rep.notes];
   }
 
-  return { PREFIX, GROUP_NAME, VpnError, trim, decode, encodeField, sanitize, parse, summary, load, write, replaceRows,
-    check, needsCredentials, groupFields, setMssfix, setCiphers, enrich, importFiles, describe, b64encode };
+  // Lunghezza stimata del testo cifrato di un testo in chiaro (riempimento a 1 KiB, base64), come la scheda la mostra.
+  function cipherChars(plain) {
+    const bytes = utf8.encode(plain).length + 24;
+    return 4 * Math.ceil((Math.ceil(bytes / 1024) * 1024 + 28) / 3);
+  }
+  // §10.2 punto 4: avviso con il conteggio quando il testo cifrato arriva al 90% di max (l'app non legge oltre); null
+  // sotto. I profili "#2", "#3"… vengono dai file con più remote.
+  const NEAR_LIMIT = 0.9;
+  function sizeWarning(plain, max, model) {
+    const chars = cipherChars(plain);
+    if (chars < max * NEAR_LIMIT) return null;
+    const extra = model.profiles.filter((p) => / #\d+$/.test(p.name)).length;
+    return 'Attenzione: testo cifrato di circa ' + chars + ' caratteri su ' + max + ' (' + Math.floor(chars * 100 / max) + '%), con '
+      + model.profiles.length + ' profili' + (extra ? ' (' + extra + ' da remote in più: #2, #3…)' : '') + ' in ' + model.groups.length + ' gruppi. '
+      + (chars > max ? 'Cifra lo rifiuta: ' : 'Prima di aggiungerne altri ')
+      + 'togli i profili che non servono' + (extra ? ' (i #2, #3… non nascono importando con "file con più remote: tieni solo il primo")' : '') + '.';
+  }
+
+  return { PREFIX, GROUP_NAME, ACCEPTED, VpnError, trim, decode, encodeField, sanitize, parse, summary, load, write, replaceRows,
+    check, needsCredentials, groupFields, setMssfix, setCiphers, enrich, importFiles, describe, b64encode, explainRefused,
+    cipherChars, sizeWarning };
 })();
 // VPN-CORE-END
 
@@ -1283,6 +1479,13 @@ const VPN = (() => {
     s.value = value;
     return s;
   }
+  // udp o tcp (§10.2 punto 4): i profili TCP l'app li prova dopo gli UDP
+  function protoSelect(k, value, onChange) {
+    const s = el('select', { 'data-k': k, 'data-campo': 'proto', 'aria-label': 'Protocollo', onchange: (e) => onChange(e.target.value) },
+      el('option', { value: 'udp', text: 'UDP' }), el('option', { value: 'tcp', text: 'TCP' }));
+    s.value = value;
+    return s;
+  }
   const button = (k, text, label, onclick, disabled) =>
     el('button', { class: 'secondario', 'data-k': k, 'aria-label': label, text, onclick, ...(disabled ? { disabled: '' } : {}) });
 
@@ -1311,6 +1514,7 @@ const VPN = (() => {
         cell('Gruppo', groupSelect(k + 'gruppo', p.group, (v) => { p.group = v; vpnWrite(); vpnRender(); })),
         cell('Host', field(k + 'host', 'host', 'Host', p.host, set('host'))),
         cell('Porta', field(k + 'porta', 'porta', 'Porta', p.port, set('port'), { inputmode: 'numeric' })),
+        cell('Protocollo', protoSelect(k + 'proto', p.proto || 'udp', (v) => { p.proto = v; vpnWrite(); })),
         cell('IP di riserva (separati da spazi)', field(k + 'ips', 'ips', 'IP di riserva', p.ips, set('ips'))),
         cell('verify-x509-name', field(k + 'x509', 'x509', 'verify-x509-name', p.x509, set('x509'))),
         el('td', { class: 'comandi' },
@@ -1373,14 +1577,22 @@ const VPN = (() => {
     markRows($('vpnProfili'), vpn.profiles, c.profiles, false);
     markRows($('vpnAccount'), vpn.accounts, c.accounts, true);
     const lines = (title, reasons) => reasons.flatMap((r, i) => r.length ? [title + ' ' + (i + 1) + ': ' + r.map((x) => REASONS[x] || x).join(', ') + '.'] : []);
-    $('vpnNotaProfili').textContent = lines('Profilo', c.profiles).join('\n');
+    // profili TCP: informazione, non errore (§10.2 punto 4)
+    const tcp = vpn.profiles.flatMap((p, i) => (p.proto === 'tcp' ? [i + 1] : []));
+    const tcpNote = tcp.length ? [(tcp.length === 1 ? 'Profilo ' + tcp[0] + ': TCP, l\'app lo prova' : 'Profili ' + tcp.join(', ') + ': TCP, l\'app li prova')
+      + ' dopo i profili UDP (più veloci per lo streaming).'] : [];
+    $('vpnNotaProfili').textContent = [...lines('Profilo', c.profiles), ...tcpNote].join('\n');
     $('vpnNotaAccount').textContent = lines('Account', c.accounts).join('\n');
-    $('vpnNotaGruppi').textContent = [...groupErrors.values()].join('\n');
-    // come leggerà il testo l'app, e quanto sarà lungo il testo cifrato (riempimento a 1 KiB, base64)
-    const bytes = new TextEncoder().encode(testo.value).length + 24;
-    const cipherChars = 4 * Math.ceil((Math.ceil(bytes / 1024) * 1024 + 28) / 3);
+    // gruppi scritti a mano con un contenuto rifiutato (§10.2 punto 3): l'app non ne usa i profili
+    const refused = c.parsed.groups.filter((g) => g.refused.length)
+      .map((g) => 'Gruppo ' + g.name + ': non utilizzabile, ' + VPN.explainRefused(g.refused) + '.');
+    $('vpnNotaGruppi').textContent = [...groupErrors.values(), ...refused].join('\n');
+    // come leggerà il testo l'app, e quanto sarà lungo il testo cifrato (riempimento a 1 KiB, base64); dal 90% l'avviso
+    // con il conteggio dei profili
+    const near = VPN.sizeWarning(testo.value, TEXT_MAX, vpn);
     $('vpnRiepilogo').textContent = 'Come lo leggerà l\'app: ' + VPN.summary(VPN.parse(testo.value)) + '.'
-      + '\nTesto cifrato: circa ' + cipherChars + ' caratteri su ' + TEXT_MAX + ' al massimo.'
+      + '\nTesto cifrato: circa ' + VPN.cipherChars(testo.value) + ' caratteri su ' + TEXT_MAX + ' al massimo.'
+      + (near ? '\n' + near : '')
       + (vpnDropped.length ? '\nRighe vpn.* che l\'app scarta, tolte alla prima modifica: ' + vpnDropped.join('; ') + '.' : '');
   }
 
@@ -1443,7 +1655,7 @@ const VPN = (() => {
     vpnRender();
   }
   $('vpnNuovoProfilo').addEventListener('click', () => {
-    vpn.profiles.push({ name: '', group: vpn.groups.length ? vpn.groups[0].name : '', host: '', port: '1194', ips: '', x509: '' });
+    vpn.profiles.push({ name: '', group: vpn.groups.length ? vpn.groups[0].name : '', host: '', port: '1194', proto: 'udp', ips: '', x509: '' });
     vpnWrite();
     vpnRender('p:' + (vpn.profiles.length - 1) + ':nome');
   });
@@ -1462,12 +1674,14 @@ const VPN = (() => {
       files.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
     }
     const draft = structuredClone(vpn);       // un errore a metà non tocca il modulo
-    const rep = await VPN.importFiles(draft, files);
+    const rep = await VPN.importFiles(draft, files, { onlyFirst: $('vpnSoloPrimo').checked });
     vpn = draft;
     $('vpnFile').value = '';
     vpnWrite();
     vpnRender();
-    say(VPN.describe(rep).join('\n') + '\nControlla i profili, poi torna su Testo e premi Cifra.', 'ok');
+    // §10.2 punto 4: i remote in più possono avvicinare il testo cifrato al limite che l'app legge
+    const near = VPN.sizeWarning(testo.value, TEXT_MAX, vpn);
+    say(VPN.describe(rep).join('\n') + (near ? '\n' + near : '') + '\nControlla i profili, poi torna su Testo e premi Cifra.', 'ok');
   }));
 })();
 </script>
