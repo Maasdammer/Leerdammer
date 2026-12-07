@@ -516,6 +516,8 @@ const VPN = (() => {
   const REFUSED_PASSWORD_KEY = 'chiave privata con password';
   const REFUSED_CIPHERS = 'data-ciphers senza cifrari supportati';
   const REFUSED_TAP = 'dev tap';
+  // §10.2 punto 6 (Roberto, 07/12): senza <ca> e senza peer-fingerprint OpenVPN 3 si ferma ("CA not defined").
+  const REFUSED_NO_CA = 'CA assente';
   // Spiegazione dei motivi nella pagina (esito dell'import e modulo); l'app scrive nel log solo il motivo.
   const REFUSED_HELP = {
     'pkcs12': 'certificato in formato pkcs12, che OpenVPN 3 non legge (servono i blocchi <cert> e <key>)',
@@ -525,6 +527,7 @@ const VPN = (() => {
     [REFUSED_PASSWORD_KEY]: 'chiave privata protetta da password, che l\'app non può chiedere (serve la chiave senza password)',
     [REFUSED_CIPHERS]: 'data-ciphers elenca solo cifrari che OpenVPN 3 non usa (BF-CBC, DES, 3DES o sconosciuti)',
     [REFUSED_TAP]: 'modalità TAP, che OpenVPN 3 non supporta',
+    [REFUSED_NO_CA]: 'manca il certificato della CA (né <ca> né peer-fingerprint): caricalo con "Carica file mancante" nella riga del gruppo',
   };
   function explainRefused(list) { return list.map((r) => REFUSED_HELP[r] || r).join('; '); }
   function isEncryptedKeyLine(l) {
@@ -546,6 +549,7 @@ const VPN = (() => {
     // ultimo valore come OptionList.get_ptr di OpenVPN 3 (vale l'ultima riga)
     let dataCiphers = null, ncpCiphers = null, devType = null, dev = null;
     let needsCredentials = false;
+    let hasCa = false, fingerprint = false;
     const lines = text.split('\n').map((l) => trim(l.replace(/\r+$/, '')));
     let i = 0;
     while (i < lines.length) {
@@ -563,6 +567,7 @@ const VPN = (() => {
           out.push('</' + tag + '>');
           if (refusing) refuse(refusing);
           if (tag === 'key' && lines.slice(i, end).some(isEncryptedKeyLine)) refuse(REFUSED_PASSWORD_KEY);
+          if (tag === 'ca' && lines.slice(i, end).some((l) => l)) hasCa = true;
         } else {
           drop('<' + tag + '>');
           // credenziali in linea: i valori si tolgono, ma il gruppo le chiede come con la direttiva
@@ -587,6 +592,7 @@ const VPN = (() => {
         else if (name === 'ncp-ciphers') ncpCiphers = arg;
         else if (name === 'dev-type') devType = arg;
         else if (name === 'dev') dev = arg;
+        else if (name === 'peer-fingerprint') fingerprint = true;
       }
       else if (OPTION_NAME.test(name)) drop(name);
       else drop('riga non valida');
@@ -598,7 +604,151 @@ const VPN = (() => {
     // OpenVPN 3: dev-type, altrimenti dev; "tap…" → "TAP mode is not supported"
     const devValue = devType ?? dev;
     if (devValue !== null && devValue.toLowerCase().startsWith('tap')) refuse(REFUSED_TAP);
+    // ultimo: un blocco <ca> non vuoto o peer-fingerprint (§10.2 punto 6)
+    if (!hasCa && !fingerprint) refuse(REFUSED_NO_CA);
     return { text: out.map((l) => l + '\n').join(''), needsCredentials, removed, refused };
+  }
+
+  // --- File richiamati dal profilo (§10.2 punto 6, Roberto 07/12): come OvpnFiles nell'app (parità nei vettori) ---
+  // "ca file.crt", "tls-auth ta.key 1"…: OpenVPN 3 non legge file, quindi il contenuto entra nel profilo come blocco. Del
+  // file si prendono solo i blocchi PEM del tipo giusto (niente altro testo, niente chiusure di blocco nascoste); un file
+  // che non ne ha, o con un blocco rovinato, si rifiuta con il motivo. Abbinamento sul nome senza percorso, maiuscole libere.
+  const FILE_KINDS = {
+    'ca': [/^CERTIFICATE$/, 'non è un certificato PEM'],
+    'cert': [/^CERTIFICATE$/, 'non è un certificato PEM'],
+    'extra-certs': [/^CERTIFICATE$/, 'non è un certificato PEM'],
+    'key': [/^(RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY$/, 'non è una chiave privata PEM'],
+    'tls-auth': [/^OpenVPN Static key V1$/, 'non è una chiave OpenVPN (Static key V1)'],
+    'tls-crypt': [/^OpenVPN Static key V1$/, 'non è una chiave OpenVPN (Static key V1)'],
+    'tls-crypt-v2': [/^OpenVPN tls-crypt-v2 client key$/, 'non è una chiave tls-crypt-v2'],
+  };
+  const PEM_BROKEN = 'PEM rovinato';
+  const PEM_BODY = /^[A-Za-z0-9+/=]+$/;
+  const PEM_HEADER = /^[A-Za-z0-9-]+:.*$/;      // Proc-Type, DEK-Info delle chiavi PEM cifrate
+  const PEM_BEGIN = /^-----BEGIN (.+)-----$/;
+  // Righe dei blocchi PEM di tipo kind nel testo di un file: { lines } oppure { error }.
+  function pemOf(kind, content) {
+    const [label, what] = FILE_KINDS[kind];
+    const out = [];
+    let open = null;
+    for (const raw of content.split('\n')) {
+      const l = trim(raw.replace(/\r+$/, ''));
+      if (open === null) {
+        const m = PEM_BEGIN.exec(l);
+        if (m && label.test(m[1])) { open = m[1]; out.push(l); }
+        continue;
+      }
+      if (!l) continue;
+      if (l === '-----END ' + open + '-----') { out.push(l); open = null; continue; }
+      if (PEM_BODY.test(l) || (kind === 'key' && PEM_HEADER.test(l))) { out.push(l); continue; }
+      return { error: PEM_BROKEN };
+    }
+    if (open !== null) return { error: PEM_BROKEN };
+    return out.length ? { lines: out } : { error: what };
+  }
+  // Righe fuori dai blocchi che richiamano un file: [{ i, kind, base, dir }] (dir: direzione di tls-auth, 0 o 1). Un
+  // richiamo di un tipo che il profilo ha già in linea (<ca> e "ca file") è superfluo: non conta, la pulizia lo toglie.
+  function fileRefs(lines) {
+    const out = [];
+    const blocks = new Set();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line || line[0] === '#' || line[0] === ';') continue;
+      const open = OPEN_TAG.exec(line);
+      if (open) {
+        const end = closeOf(lines, i + 1, open[1].toLowerCase());
+        if (end < 0) break;
+        blocks.add(open[1].toLowerCase());
+        i = end;
+        continue;
+      }
+      const kind = optionName(line);
+      if (!ALLOWED_BLOCKS.has(kind)) continue;
+      const rest = trim(line.slice(line.split(' ')[0].split('\t')[0].length));
+      let file, after;
+      if (rest[0] === '"') {
+        const e = rest.indexOf('"', 1);
+        if (e < 0) continue;
+        file = rest.slice(1, e); after = rest.slice(e + 1);
+      } else {
+        file = rest.split(/[ \t]+/)[0]; after = rest.slice(file.length);
+      }
+      const base = baseName(file);
+      if (!base || file === '[inline]') continue;
+      const more = trim(after).split(/[ \t]+/).filter((a) => a);
+      out.push({ i, kind, base, dir: kind === 'tls-auth' && /^[01]$/.test(more[0] || '') ? more[0] : null });
+    }
+    return out.filter((r) => !blocks.has(r.kind));
+  }
+  function splitTrimmed(text) { return text.split('\n').map((l) => trim(l.replace(/\r+$/, ''))); }
+  // Ricerca di un file richiamato da un .ovpn (Roberto, 07/12): ca.crt e ta.key si chiamano così in molti provider. Prima
+  // la cartella del .ovpn, poi il resto dell'import; più file con lo stesso nome e contenuto diverso → ambiguo, nessuna
+  // scelta; stesso nome e contenuto identico (a parte a capo e spazi ai bordi) → non ambiguo. files: [{ path, text }].
+  // Restituisce lookup(nome) → { text } | { ambiguous: true } | null, per inlineFiles.
+  function dirName(p) { const s = p.replace(/\\/g, '/'); return s.includes('/') ? s.slice(0, s.lastIndexOf('/')) : ''; }
+  function sameContent(t) { return trim(t.replace(/\r/g, '')); }
+  function fileLookup(ovpnPath, files) {
+    const dir = dirName(ovpnPath).toLowerCase();
+    return (base) => {
+      const lower = base.toLowerCase();
+      const all = files.filter((f) => baseName(f.path).toLowerCase() === lower);
+      const near = all.filter((f) => dirName(f.path).toLowerCase() === dir);
+      for (const set of [near, all]) {
+        if (!set.length) continue;
+        const kinds = new Set(set.map((f) => sameContent(f.text)));
+        return kinds.size === 1 ? { text: set[0].text } : { ambiguous: true };
+      }
+      return null;
+    };
+  }
+  // Testo con i file trovati da lookup(nome senza percorso) incorporati come blocchi. inlined: nomi dei file incorporati;
+  // missing: non trovati; ambiguous: più file diversi con quel nome; bad: [{ file, reason }]. Le righe non risolte restano.
+  function inlineFiles(text, lookup) {
+    const raw = text.split('\n');
+    const inlined = [], missing = [], ambiguous = [], bad = [];
+    const add = (list, v) => { if (!list.includes(v)) list.push(v); };
+    for (const r of fileRefs(splitTrimmed(text))) {
+      const found = lookup(r.base);
+      if (found == null) { add(missing, r.base); continue; }
+      if (found.ambiguous) { add(ambiguous, r.base); continue; }
+      const content = found.text;
+      const pem = pemOf(r.kind, content);
+      if (pem.error) { if (!bad.some((b) => b.file === r.base)) bad.push({ file: r.base, reason: pem.error }); continue; }
+      raw[r.i] = (r.dir !== null ? 'key-direction ' + r.dir + '\n' : '') + '<' + r.kind + '>\n' + pem.lines.join('\n') + '\n</' + r.kind + '>';
+      add(inlined, r.base);
+    }
+    return { text: raw.join('\n'), inlined, missing, ambiguous, bad };
+  }
+  // Righe che richiamano un file ancora da incorporare (nome scritto come lo vuole OpenVPN 3), una per riga. Restano nella
+  // parte comune del gruppo nella pagina: l'app le toglie ("ca su file"), la pagina ne ricava l'avviso e il pulsante.
+  function refLines(text) {
+    const lines = splitTrimmed(text);
+    return fileRefs(lines).map((r) => r.kind + lines[r.i].slice(lines[r.i].split(' ')[0].split('\t')[0].length) + '\n').join('');
+  }
+  // Nomi dei file che il gruppo richiama e non ha ancora.
+  function missingFiles(common) { return [...new Set(fileRefs(splitTrimmed(common)).map((r) => r.base))]; }
+  // "Carica file mancante": files [{ name, text }] abbinati per nome ai richiami del gruppo. Con la CA assente e senza un
+  // richiamo "ca", un file con un altro nome che contiene un certificato diventa la <ca>. → { common, used, errors }.
+  function attachFiles(common, files) {
+    const byName = new Map(files.map((f) => [baseName(f.name).toLowerCase(), f]));
+    const refs = fileRefs(splitTrimmed(common));
+    const wanted = new Set(refs.map((r) => r.base.toLowerCase()));
+    const r = inlineFiles(common, (b) => (byName.has(b.toLowerCase()) ? { text: byName.get(b.toLowerCase()).text } : null));
+    let t = r.text;
+    const used = [...r.inlined];
+    const errors = r.bad.map((b) => b.file + ': ' + b.reason);
+    const others = files.filter((f) => !wanted.has(baseName(f.name).toLowerCase()));
+    const caRef = refs.some((x) => x.kind === 'ca');
+    for (const f of others) {
+      const name = baseName(f.name);
+      if (!caRef && sanitize(t).refused.includes(REFUSED_NO_CA)) {
+        const pem = pemOf('ca', f.text);
+        if (pem.error) { errors.push(name + ': ' + pem.error); continue; }
+        t = t.replace(/\n?$/, '\n') + '<ca>\n' + pem.lines.join('\n') + '\n</ca>\n';
+        used.push(name);
+      } else errors.push(name + ': non è tra i file che mancano a questo gruppo');
+    }
+    return { common: t, used, errors };
   }
 
   // --- Lettura delle righe come l'app (VpnConfig.parse) ---
@@ -697,7 +847,9 @@ const VPN = (() => {
       const { kind, id } = splitKey(key);
       if (kind === 'g') {
         const g = groupOf(id, value);
-        if (typeof g === 'string') dropped.push(key + ': ' + g); else groups.push({ name: g.name, common: g.common });
+        // i richiami ai file non ancora incorporati restano nel modulo (§10.2 punto 6): l'app li toglie
+        if (typeof g === 'string') dropped.push(key + ': ' + g);
+        else groups.push({ name: g.name, common: g.common + refLines(keepBom.decode(b64decode(value))) });
       } else if ((kind === 'p' || kind === 'a') && !INDEX.test(id)) dropped.push(key + ': indice');
       else if (kind === 'p') {
         const f = fields(value);
@@ -910,9 +1062,11 @@ const VPN = (() => {
     if (e.method !== 8) throw new VpnError(label + ': ' + baseName(e.name) + ': compressione non gestita.');
     return inflateRaw(raw, MAX_FILE, label + ': ' + baseName(e.name));
   }
-  // files: [{ name, bytes }] → [{ path, text }] dei soli .ovpn e account_<gruppo>.txt. Errori prima di toccare il modello.
+  // files: [{ name, bytes }] → [{ path, text }] dei soli .ovpn e account_<gruppo>.txt, più gli altri file (others: { path,
+  // load }), letti solo se un profilo li richiama (§10.2 punto 6). Errori prima di toccare il modello.
   async function expand(files) {
-    const items = [], notes = [];
+    const items = [], notes = [], others = [];
+    const junk = (p) => baseName(p).startsWith('._') || p.includes('__MACOSX/');
     for (const f of files) {
       if (/\.zip$/i.test(f.name)) {
         if (f.bytes.length > MAX_ZIP) throw new VpnError(f.name + ': zip troppo grande.');
@@ -921,19 +1075,26 @@ const VPN = (() => {
           if (!wanted(e.name)) {
             if (otherText(e.name)) notes.push(baseName(e.name) + ': non è un account_<gruppo>.txt, non letto.');
             else other++;
+            if (!junk(e.name) && baseName(e.name) && e.usize <= MAX_FILE) {
+              others.push({ path: e.name, load: async () => fileText.decode(await zipData(f.bytes, e, f.name)) });
+            }
             continue;
           }
           items.push({ path: e.name, text: fileText.decode(await zipData(f.bytes, e, f.name)) });
           used++;
         }
-        notes.push(f.name + ': ' + used + ' file letti' + (other ? ', ' + other + ' altri ignorati' : '') + '.');
+        notes.push(f.name + ': ' + used + ' file letti' + (other ? ', ' + other + ' altri (usati solo se un profilo li richiama)' : '') + '.');
       } else if (wanted(f.name)) {
         if (f.bytes.length > MAX_FILE) throw new VpnError(f.name + ': file troppo grande.');
         items.push({ path: f.name, text: fileText.decode(f.bytes) });
-      } else if (otherText(f.name)) notes.push(f.name + ': non è un account_<gruppo>.txt, non letto.');
-      else notes.push(f.name + ': né .ovpn né .zip né account_<gruppo>.txt, ignorato.');
+      } else {
+        // scelto insieme ai .ovpn: può essere un file che un profilo richiama (ca.crt, ta.key…)
+        const txt = otherText(f.name);
+        if (f.bytes.length <= MAX_FILE) others.push({ path: f.name, load: async () => fileText.decode(f.bytes), loose: !txt });
+        if (txt) notes.push(f.name + ': non è un account_<gruppo>.txt, non letto.');
+      }
     }
-    return { items, notes };
+    return { items, notes, others };
   }
 
   // Protocollo di una riga remote o proto: udp, udp4, udp6 → udp; tcp, tcp4, tcp6 (anche "-client") → tcp; altro → null.
@@ -1057,21 +1218,34 @@ const VPN = (() => {
   // opts.onlyFirst solo il primo, con gli IP degli altri (stessa porta e protocollo) come IP di riserva.
   async function importFiles(model, files, opts = {}) {
     const onlyFirst = !!opts.onlyFirst;
-    const { items, notes } = await expand(files);
+    const { items, notes, others } = await expand(files);
     const rep = { groupsNew: [], profilesNew: 0, profilesSame: 0, accountsNew: 0, accountsChanged: 0, notes, tcpNew: 0, multi: [] };
     const byTag = new Map();
     const removedBy = new Map();   // gruppo → direttive tolte dalla pulizia (avviso nell'esito)
     const weakBy = new Map();      // gruppo → cipher a 64 bit senza lista (informazione nell'esito)
+    const filesBy = new Map();     // gruppo → { inlined, missing, ambiguous } (§10.2 punto 6)
     const accountFiles = [];
+    // §10.2 punto 6: si leggono solo gli altri file con il nome di un file richiamato da un profilo
+    const refNames = new Set(items.filter((it) => !ACCOUNT_FILE.test(baseName(it.path)))
+      .flatMap((it) => fileRefs(splitTrimmed(it.text)).map((r) => r.base.toLowerCase())));
+    const attached = [];
+    for (const o of others) if (refNames.has(baseName(o.path).toLowerCase())) attached.push({ path: o.path, text: await o.load() });
+    const usedFiles = new Set();
     for (const it of items) {
       const base = baseName(it.path);
       if (ACCOUNT_FILE.test(base)) { accountFiles.push(it); continue; }
       const r = readOvpn(it.text);
       if (r.error) { rep.notes.push(base + ': ' + r.error + '.'); continue; }
-      const clean = sanitize(it.text);
-      // rifiuti chiari (§10.2 punto 3): il file non entra nel modulo, il motivo va nell'esito
-      if (clean.refused.length) { rep.notes.push(base + ': ' + explainRefused(clean.refused) + ', saltato.'); continue; }
-      const common = enrich(clean.text);
+      const inl = inlineFiles(it.text, fileLookup(it.path, attached));
+      for (const b of inl.bad) rep.notes.push(base + ': ' + b.file + ' ' + b.reason + ', non incorporato.');
+      const clean = sanitize(inl.text);
+      // rifiuti chiari (§10.2 punto 3): il file non entra nel modulo, il motivo va nell'esito. La CA assente no: il gruppo
+      // resta, con l'avviso e il pulsante "Carica file mancante" (§10.2 punto 6)
+      const fatal = clean.refused.filter((x) => x !== REFUSED_NO_CA);
+      if (fatal.length) { rep.notes.push(base + ': ' + explainRefused(fatal) + ', saltato.'); continue; }
+      for (const f of inl.inlined) usedFiles.add(f.toLowerCase());
+      // i richiami non risolti restano nella parte comune: l'app li toglie, la pagina li mostra
+      const common = enrich(clean.text) + refLines(inl.text);
       const wantedName = groupNameFor(r.tag, it.path);
       const key = withoutProto(common);
       let g = model.groups.find((x) => withoutProto(x.common) === key);
@@ -1082,7 +1256,14 @@ const VPN = (() => {
         rep.groupsNew.push(name + (name !== wantedName ? ' (parte comune diversa da ' + wantedName + ')' : ''));
       }
       if (!removedBy.has(g.name)) removedBy.set(g.name, new Set());
-      for (const x of clean.removed) if (!MOVED.has(x)) removedBy.get(g.name).add(x);
+      // "ca su file" dei richiami ancora da risolvere: al loro posto l'avviso dei file mancanti o ambigui
+      const pending = new Set(fileRefs(splitTrimmed(inl.text)).map((x) => x.kind + ' su file'));
+      for (const x of clean.removed) if (!MOVED.has(x) && !pending.has(x)) removedBy.get(g.name).add(x);
+      if (!filesBy.has(g.name)) filesBy.set(g.name, { inlined: new Set(), missing: new Set(), ambiguous: new Set() });
+      const fb = filesBy.get(g.name);
+      inl.inlined.forEach((x) => fb.inlined.add(x));
+      inl.missing.forEach((x) => fb.missing.add(x));
+      inl.ambiguous.forEach((x) => fb.ambiguous.add(x));
       const weak = weakCipher(common);
       if (weak) weakBy.set(g.name, weak);
       // account_<nome>.txt vale per i gruppi nati da quel nome (#nst-pool o nome del file), anche zoog-2
@@ -1130,6 +1311,24 @@ const VPN = (() => {
     for (const [name, set] of removedBy) {
       if (set.size) rep.notes.push('Gruppo ' + name + ': ' + (set.size === 1 ? 'tolta 1 direttiva che' : 'tolte ' + set.size + ' direttive che')
         + ' l\'app non usa o non ammette: ' + [...set].join(', ') + '.');
+    }
+    for (const [name, fb] of filesBy) {
+      if (fb.inlined.size) rep.notes.push('Gruppo ' + name + ': incorporati nel profilo ' + [...fb.inlined].join(', ') + '.');
+      for (const f of fb.ambiguous) {
+        rep.notes.push('Gruppo ' + name + ': file ambiguo: ' + f + ', importa questo provider da solo o usa Carica file mancante.');
+      }
+      const missing = [...fb.missing].filter((f) => !fb.ambiguous.has(f));
+      if (missing.length) rep.notes.push('Gruppo ' + name + ': manca ' + missing.join(', ') + ': usa Carica file mancante nella riga del gruppo.');
+    }
+    for (const g of model.groups) {
+      if (filesBy.has(g.name) && sanitize(g.common).refused.includes(REFUSED_NO_CA)) {
+        rep.notes.push('Gruppo ' + g.name + ': non utilizzabile finché non ha la CA (' + REFUSED_HELP[REFUSED_NO_CA] + ').');
+      }
+    }
+    for (const o of others) {
+      if (o.loose && !usedFiles.has(baseName(o.path).toLowerCase())) {
+        rep.notes.push(baseName(o.path) + ': né .ovpn né .zip né account_<gruppo>.txt, e nessun profilo lo richiama: ignorato.');
+      }
     }
     for (const [name, cipher] of weakBy) {
       rep.notes.push('Gruppo ' + name + ': cipher ' + cipher + ' senza data-ciphers, che OpenVPN 3 non usa: funziona solo se il server'
@@ -1180,7 +1379,7 @@ const VPN = (() => {
 
   return { PREFIX, GROUP_NAME, ACCEPTED, VpnError, trim, decode, encodeField, sanitize, parse, summary, load, write, replaceRows,
     check, needsCredentials, groupFields, setMssfix, setCiphers, enrich, importFiles, describe, b64encode, explainRefused,
-    cipherChars, sizeWarning };
+    cipherChars, sizeWarning, REFUSED_NO_CA, inlineFiles, fileLookup, missingFiles, attachFiles, MAX_FILE };
 })();
 // VPN-CORE-END
 
@@ -1500,8 +1699,36 @@ const VPN = (() => {
         cell('Cifrari', field(k + 'cifrari', 'cifrari', 'Cifrari', f.ciphers, (v, t) => setGroupOption(i, 'cifrari', v, t))),
         cell('Profili', String(vpn.profiles.filter((p) => p.group === g.name).length)),
         cell('Account', String(vpn.accounts.filter((a) => a.group === g.name).length)),
-        el('td', { class: 'comandi' }, button(k + 'togli', 'Togli', 'Togli il gruppo ' + g.name, () => removeGroup(i))));
+        el('td', { class: 'comandi' },
+          lacksFiles(g) ? button(k + 'carica', 'Carica file mancante', 'Carica file mancante per il gruppo ' + g.name, () => attachTo(i)) : null,
+          button(k + 'togli', 'Togli', 'Togli il gruppo ' + g.name, () => removeGroup(i))));
     }));
+  }
+  // §10.2 punto 6: file richiamati e non incorporati, o CA assente
+  function lacksFiles(g) {
+    return VPN.missingFiles(g.common).length > 0 || VPN.sanitize(g.common).refused.includes(VPN.REFUSED_NO_CA);
+  }
+  // "Carica file mancante": i file scelti si abbinano per nome ai richiami del gruppo e si incorporano, senza rifare
+  // l'import. Le chiavi private restano solo nella parte comune, cioè nel testo cifrato.
+  function attachTo(i) {
+    const input = el('input', { type: 'file', multiple: '' });
+    input.addEventListener('change', () => run(async () => {
+      const g = vpn.groups[i];
+      const files = [];
+      for (const f of Array.from(input.files)) {
+        if (f.size > VPN.MAX_FILE) throw new Error(f.name + ': file troppo grande.');
+        files.push({ name: f.name, text: new TextDecoder('utf-8').decode(await f.arrayBuffer()) });
+      }
+      if (!files.length) return;
+      const r = VPN.attachFiles(g.common, files);
+      if (r.used.length) { g.common = r.common; vpnWrite(); vpnRender(); }
+      const left = VPN.missingFiles(g.common);
+      const msg = ['Gruppo ' + g.name + ': ' + (r.used.length ? 'incorporati ' + r.used.join(', ') : 'nessun file incorporato') + '.',
+        ...r.errors.map((e) => e + '.'),
+        left.length ? 'Manca ancora: ' + left.join(', ') + '.' : ''].filter((x) => x).join('\n');
+      say(msg + (r.used.length ? '\nPoi torna su Testo e premi Cifra.' : ''), r.errors.length || !r.used.length ? 'errore' : 'ok');
+    }));
+    input.click();
   }
   function renderProfiles() {
     const n = vpn.profiles.length;
@@ -1586,7 +1813,12 @@ const VPN = (() => {
     // gruppi scritti a mano con un contenuto rifiutato (§10.2 punto 3): l'app non ne usa i profili
     const refused = c.parsed.groups.filter((g) => g.refused.length)
       .map((g) => 'Gruppo ' + g.name + ': non utilizzabile, ' + VPN.explainRefused(g.refused) + '.');
-    $('vpnNotaGruppi').textContent = [...groupErrors.values(), ...refused].join('\n');
+    // §10.2 punto 6: file richiamati e ancora da incorporare
+    const missing = vpn.groups.flatMap((g) => {
+      const m = VPN.missingFiles(g.common);
+      return m.length ? ['Gruppo ' + g.name + ': manca ' + m.join(', ') + ' (Carica file mancante).'] : [];
+    });
+    $('vpnNotaGruppi').textContent = [...groupErrors.values(), ...missing, ...refused].join('\n');
     // come leggerà il testo l'app, e quanto sarà lungo il testo cifrato (riempimento a 1 KiB, base64); dal 90% l'avviso
     // con il conteggio dei profili
     const near = VPN.sizeWarning(testo.value, TEXT_MAX, vpn);
