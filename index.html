@@ -40,6 +40,11 @@
   table.vpn input[inputmode=numeric] { width: 6em; }
   table.vpn .num { width: 2.5em; opacity: 0.8; }
   table.vpn .comandi { white-space: nowrap; }
+  /* §14: caselle Preferito ed Escluso, strette e centrate; la riga dell'escluso attenuata ma modificabile */
+  table.vpn .casella { width: 5.5em; text-align: center; }
+  table.vpn input[type=checkbox] { width: 1.3em; height: 1.3em; min-width: 0; padding: 0; margin: 0; accent-color: var(--accento); }
+  table.vpn tr.escluso td:not(.casella):not(.comandi) { opacity: 0.5; }
+  .nota.avviso { color: #d33; opacity: 1; font-weight: 600; }
   .password { display: flex; gap: 4px; }
   [aria-invalid=true] { background: #c003 !important; }
   @media (max-width: 760px) {
@@ -52,6 +57,8 @@
     table.vpn .comandi { display: flex; gap: 8px; padding-top: 8px; }
     table.vpn td.num { width: 100%; font-weight: 600; opacity: 1; }
     table.vpn td.num::before { content: attr(data-titolo) ' '; }
+    table.vpn td.casella { display: inline-flex; width: auto; gap: 8px; align-items: center; margin-right: 20px; }
+    table.vpn td.casella[data-etichetta]::before { display: inline; margin: 0; }
   }
 </style>
 </head>
@@ -120,11 +127,12 @@
 
       <h2>Profili</h2>
       <table id="vpnProfili" class="vpn">
-        <thead><tr><th class="num">#</th><th>Nome</th><th>Gruppo</th><th>Host</th><th>Porta</th><th>Protocollo</th><th>IP di riserva</th><th>verify-x509-name</th><th></th></tr></thead>
+        <thead><tr><th class="num">#</th><th>Nome</th><th class="casella">Preferito</th><th class="casella">Escluso</th><th>Gruppo</th><th>Host</th><th>Porta</th><th>Protocollo</th><th>IP di riserva</th><th>verify-x509-name</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
       <div class="riga"><button id="vpnNuovoProfilo" class="secondario">Aggiungi profilo</button></div>
       <p id="vpnNotaProfili" class="nota"></p>
+      <p id="vpnNotaAuto" class="nota" role="status"></p>
 
       <h2>Account</h2>
       <table id="vpnAccount" class="vpn">
@@ -796,13 +804,31 @@ const VPN = (() => {
     return { name: id, common: clean.text, needsCredentials: clean.needsCredentials, removed: clean.removed, refused: clean.refused };
   }
 
+  // §14 (Roberto 12/12): profili preferiti ed esclusi da Automatico, righe a sé (le build vecchie le scartano e tengono
+  // i profili). Numeri separati da spazi.
+  const PREFERRED_KEY = 'vpn.auto';
+  const EXCLUDED_KEY = 'vpn.noauto';
+  // Come VpnConfig.numbers: numeri validi di profili esistenti, senza ripetizioni e in ordine; nei rifiuti i conteggi.
+  function autoNumbers(key, value, known, rejected) {
+    if (value == null) return [];
+    const parts = trim(value).split(JAVA_SPACES).filter((s) => s);
+    const good = parts.filter((s) => INDEX.test(s)).map((s) => parseInt(s, 10));
+    if (good.length !== parts.length) rejected.push(key + ': ' + (parts.length - good.length) + ' numeri non validi');
+    const absent = [...new Set(good)].filter((n) => !known.has(n)).length;
+    if (absent) rejected.push(key + ': ' + absent + ' profili assenti');
+    return [...new Set(good.filter((n) => known.has(n)))].sort((a, b) => a - b);
+  }
+
   // Ciò che l'app ricava dal testo: gruppi, profili e account validi in ordine di n, righe scartate ("chiave: motivo").
   function parse(text) {
     const rejected = [];
     const groups = new Map();
     const rawP = [], rawA = [];
+    let rawPreferred = null, rawExcluded = null;
     for (const [key, value] of readLines(text)) {
       if (!key.startsWith(PREFIX)) continue;
+      if (key === PREFERRED_KEY) { rawPreferred = value; continue; }
+      if (key === EXCLUDED_KEY) { rawExcluded = value; continue; }
       const { kind, id } = splitKey(key);
       if (kind === 'g') {
         const g = groupOf(id, value);
@@ -825,7 +851,13 @@ const VPN = (() => {
       const g = groups.get(p.group);
       return g && !g.refused.length && (!g.needsCredentials || accounts.some((a) => a.group === p.group));
     }).map((p) => p.n);
-    return { groups: [...groups.values()], profiles, accounts, rejected, usable };
+    // come l'app: un profilo sia preferito sia escluso resta escluso
+    const known = new Set(profiles.map((p) => p.n));
+    const excluded = autoNumbers(EXCLUDED_KEY, rawExcluded, known, rejected);
+    const both = autoNumbers(PREFERRED_KEY, rawPreferred, known, rejected);
+    const preferred = both.filter((n) => !excluded.includes(n));
+    if (both.length > preferred.length) rejected.push(PREFERRED_KEY + ': ' + (both.length - preferred.length) + ' anche esclusi');
+    return { groups: [...groups.values()], profiles, accounts, rejected, usable, preferred, excluded };
   }
   // Come VpnConfig.summary: la riga che l'app scrive nel log.
   function summary(c) {
@@ -834,16 +866,24 @@ const VPN = (() => {
     return c.groups.length + ' gruppi, ' + c.profiles.length + ' profili (' + c.usable.length + ' utilizzabili), '
       + c.accounts.length + ' account' + (c.rejected.length ? ', scartate: ' + c.rejected.join('; ') : '')
       + (cleaned.length ? ', tolte: ' + cleaned.map((g) => g.name + ' (' + g.removed.join(', ') + ')').join('; ') : '')
-      + (refused.length ? ', non utilizzabili: ' + refused.map((g) => g.name + ' (' + g.refused.join(', ') + ')').join('; ') : '');
+      + (refused.length ? ', non utilizzabili: ' + refused.map((g) => g.name + ' (' + g.refused.join(', ') + ')').join('; ') : '')
+      + (c.preferred.length ? ', preferiti: ' + c.preferred.join(' ') : '')
+      + (c.excluded.length ? ', esclusi: ' + c.excluded.join(' ') : '');
   }
 
-  // --- Modulo: modello { groups: [{name, common}], profiles: [{name, group, host, port, proto, ips, x509}], accounts:
-  // [{group, user, password}] }, tutto testo. Si legge dal testo all'apertura della scheda e si riscrive a ogni modifica.
+  // --- Modulo: modello { groups: [{name, common}], profiles: [{name, group, host, port, proto, ips, x509, auto}],
+  // accounts: [{group, user, password}] }, tutto testo. auto (§14): 'preferito', 'escluso' o '', legato al profilo e non
+  // alla posizione. Si legge dal testo all'apertura della scheda e si riscrive a ogni modifica.
+  const AUTO_PREFERRED = 'preferito';
+  const AUTO_EXCLUDED = 'escluso';
   function load(text) {
     const dropped = [];
     const groups = [], P = [], A = [];
+    let rawPreferred = null, rawExcluded = null;
     for (const [key, value] of readLines(text)) {
       if (!key.startsWith(PREFIX)) continue;
+      if (key === PREFERRED_KEY) { rawPreferred = value; continue; }
+      if (key === EXCLUDED_KEY) { rawExcluded = value; continue; }
       const { kind, id } = splitKey(key);
       if (kind === 'g') {
         const g = groupOf(id, value);
@@ -856,7 +896,7 @@ const VPN = (() => {
         if (f.length < 5 || f.length > 7) dropped.push(key + ': campi');
         else if (!PROTOS.includes(trim(f[4]).toLowerCase())) dropped.push(key + ': ' + BAD_PROTO);
         else P.push({ n: indexOf(key), name: trim(f[0]), group: trim(f[1]), host: trim(f[2]), port: trim(f[3]),
-          proto: trim(f[4]).toLowerCase(), ips: trim(f[5] || '').split(JAVA_SPACES).filter((s) => s).join(' '), x509: trim(f[6] || '') });
+          proto: trim(f[4]).toLowerCase(), ips: trim(f[5] || '').split(JAVA_SPACES).filter((s) => s).join(' '), x509: trim(f[6] || ''), auto: '' });
       } else if (kind === 'a') {
         const f = fields(value);
         if (f.length !== 3) dropped.push(key + ': campi');
@@ -864,6 +904,12 @@ const VPN = (() => {
       } else dropped.push(key + ': tipo sconosciuto');
     }
     const byN = (a, b) => a.n - b.n;
+    // preferiti ed esclusi per numero di profilo, come l'app (escluso vince); i numeri senza profilo si perdono alla
+    // prima riscrittura
+    const known = new Set(P.map((p) => p.n));
+    const excluded = autoNumbers(EXCLUDED_KEY, rawExcluded, known, []);
+    const preferred = autoNumbers(PREFERRED_KEY, rawPreferred, known, []);
+    for (const p of P) p.auto = excluded.includes(p.n) ? AUTO_EXCLUDED : preferred.includes(p.n) ? AUTO_PREFERRED : '';
     const strip = ({ n, ...rest }) => rest;
     return { model: { groups, profiles: P.sort(byN).map(strip), accounts: A.sort(byN).map(strip) }, dropped };
   }
@@ -877,12 +923,17 @@ const VPN = (() => {
     return sanitize(g.common).needsCredentials || model.accounts.some((a) => trim(a.group) === g.name);
   }
   // Righe vpn.* del modello: gruppi, profili e account numerati da 1 nell'ordine del modulo. Un gruppo con account e
-  // senza auth-user-pass riceve la riga, così il testo dice da solo che le credenziali vanno mandate.
+  // senza auth-user-pass riceve la riga, così il testo dice da solo che le credenziali vanno mandate. Preferiti ed
+  // esclusi (§14) con i numeri finali dei profili, solo se ce n'è almeno uno.
   function write(model) {
     const common = (g) => (needsCredentials(model, g) && !sanitize(g.common).needsCredentials ? setOption(g.common, 'auth-user-pass', '') : g.common);
+    const numbers = (auto) => model.profiles.flatMap((p, i) => (p.auto === auto ? [i + 1] : []));
+    const auto = (key, list) => (list.length ? [key + '=' + list.join(' ')] : []);
     return [
       ...model.groups.map((g) => 'vpn.g.' + g.name + '=' + b64encode(common(g))),
       ...model.profiles.map((p, i) => 'vpn.p.' + (i + 1) + '=' + profileValue(p)),
+      ...auto(PREFERRED_KEY, numbers(AUTO_PREFERRED)),
+      ...auto(EXCLUDED_KEY, numbers(AUTO_EXCLUDED)),
       ...model.accounts.map((a, i) => 'vpn.a.' + (i + 1) + '=' + accountValue(a)),
     ];
   }
@@ -1283,7 +1334,7 @@ const VPN = (() => {
           && (p.proto || 'udp') === x.proto);
         if (same) { rep.profilesSame++; return; }
         const name = unique(k ? stem + ' #' + (k + 1) : stem, (n) => model.profiles.some((p) => p.name === n));
-        model.profiles.push({ name, group: g.name, host: x.host, port: x.port, proto: x.proto, ips: x.ips.join(' '), x509: r.x509 });
+        model.profiles.push({ name, group: g.name, host: x.host, port: x.port, proto: x.proto, ips: x.ips.join(' '), x509: r.x509, auto: '' });
         added.push(name);
         rep.profilesNew++;
         if (x.proto === 'tcp') rep.tcpNew++;
@@ -1364,6 +1415,19 @@ const VPN = (() => {
     const bytes = utf8.encode(plain).length + 24;
     return 4 * Math.ceil((Math.ceil(bytes / 1024) * 1024 + 28) / 3);
   }
+  // §14: nota sotto la tabella dei profili, da ciò che l'app ricava dal testo ([parse]). warn: tutti i profili
+  // utilizzabili esclusi, Automatico non avrebbe nulla da provare.
+  function autoNote(c) {
+    const name = (n) => { const p = c.profiles.find((x) => x.n === n); return p ? p.name : String(n); };
+    const count = (list, one, many) => list.length + ' ' + (list.length === 1 ? one : many) + ' (' + list.map(name).join(', ') + ')';
+    const parts = [];
+    if (c.preferred.length) parts.push(count(c.preferred, 'preferito', 'preferiti'));
+    if (c.excluded.length) parts.push(count(c.excluded, 'escluso', 'esclusi'));
+    const warn = c.usable.length > 0 && c.usable.every((n) => c.excluded.includes(n));
+    if (warn) return { text: 'Automatico non ha profili: togli almeno un escluso.', warn };
+    if (!parts.length) return { text: '', warn };
+    return { text: 'Automatico: ' + parts.join(', ') + '.' + (c.excluded.length ? ' Gli esclusi si usano solo come profilo fisso.' : ''), warn };
+  }
   // §10.2 punto 4: avviso con il conteggio quando il testo cifrato arriva al 90% di max (l'app non legge oltre); null
   // sotto. I profili "#2", "#3"… vengono dai file con più remote.
   const NEAR_LIMIT = 0.9;
@@ -1379,7 +1443,8 @@ const VPN = (() => {
 
   return { PREFIX, GROUP_NAME, ACCEPTED, VpnError, trim, decode, encodeField, sanitize, parse, summary, load, write, replaceRows,
     check, needsCredentials, groupFields, setMssfix, setCiphers, enrich, importFiles, describe, b64encode, explainRefused,
-    cipherChars, sizeWarning, REFUSED_NO_CA, inlineFiles, fileLookup, missingFiles, attachFiles, MAX_FILE };
+    cipherChars, sizeWarning, REFUSED_NO_CA, inlineFiles, fileLookup, missingFiles, attachFiles, MAX_FILE,
+    AUTO_PREFERRED, AUTO_EXCLUDED, autoNote };
 })();
 // VPN-CORE-END
 
@@ -1735,9 +1800,24 @@ const VPN = (() => {
     $('vpnProfili').tBodies[0].replaceChildren(...vpn.profiles.map((p, i) => {
       const k = 'p:' + i + ':';
       const set = (campo) => (v) => { p[campo] = v; vpnWrite(); };
-      return el('tr', {},
+      // §14: Preferito ed Escluso si escludono a vicenda; la scelta resta sul profilo anche se la riga si sposta
+      const tr = el('tr', p.auto === VPN.AUTO_EXCLUDED ? { class: 'escluso' } : {});
+      const box = (kind, label) => el('input', { type: 'checkbox', 'data-k': k + kind, 'data-campo': kind, 'aria-label': label + ' ' + (p.name || (i + 1)),
+        ...(p.auto === kind ? { checked: '' } : {}),
+        onchange: (e) => {
+          p.auto = e.target.checked ? kind : '';
+          const other = kind === VPN.AUTO_PREFERRED ? excl : pref;
+          other.checked = false;
+          tr.classList.toggle('escluso', p.auto === VPN.AUTO_EXCLUDED);
+          vpnWrite();
+        } });
+      const pref = box(VPN.AUTO_PREFERRED, 'Preferito da Automatico:');
+      const excl = box(VPN.AUTO_EXCLUDED, 'Escluso da Automatico:');
+      tr.append(
         numCell('Profilo', i),
         cell('Nome', field(k + 'nome', 'nome', 'Nome', p.name, set('name'))),
+        el('td', { class: 'casella', 'data-etichetta': 'Preferito' }, pref),
+        el('td', { class: 'casella', 'data-etichetta': 'Escluso' }, excl),
         cell('Gruppo', groupSelect(k + 'gruppo', p.group, (v) => { p.group = v; vpnWrite(); vpnRender(); })),
         cell('Host', field(k + 'host', 'host', 'Host', p.host, set('host'))),
         cell('Porta', field(k + 'porta', 'porta', 'Porta', p.port, set('port'), { inputmode: 'numeric' })),
@@ -1748,6 +1828,7 @@ const VPN = (() => {
           button(k + 'su', '↑', 'Sposta su', () => moveProfile(i, -1), i === 0),
           button(k + 'giu', '↓', 'Sposta giù', () => moveProfile(i, 1), i === n - 1),
           button(k + 'togli', 'Togli', 'Togli il profilo', () => removeRow('profiles', i))));
+      return tr;
     }));
   }
   function renderAccounts() {
@@ -1809,6 +1890,10 @@ const VPN = (() => {
     const tcpNote = tcp.length ? [(tcp.length === 1 ? 'Profilo ' + tcp[0] + ': TCP, l\'app lo prova' : 'Profili ' + tcp.join(', ') + ': TCP, l\'app li prova')
       + ' dopo i profili UDP (più veloci per lo streaming).'] : [];
     $('vpnNotaProfili').textContent = [...lines('Profilo', c.profiles), ...tcpNote].join('\n');
+    // §14: preferiti ed esclusi come li leggerà l'app; in rosso se Automatico resta senza profili
+    const auto = VPN.autoNote(c.parsed);
+    $('vpnNotaAuto').textContent = auto.text;
+    $('vpnNotaAuto').classList.toggle('avviso', auto.warn);
     $('vpnNotaAccount').textContent = lines('Account', c.accounts).join('\n');
     // gruppi scritti a mano con un contenuto rifiutato (§10.2 punto 3): l'app non ne usa i profili
     const refused = c.parsed.groups.filter((g) => g.refused.length)
@@ -1887,7 +1972,7 @@ const VPN = (() => {
     vpnRender();
   }
   $('vpnNuovoProfilo').addEventListener('click', () => {
-    vpn.profiles.push({ name: '', group: vpn.groups.length ? vpn.groups[0].name : '', host: '', port: '1194', proto: 'udp', ips: '', x509: '' });
+    vpn.profiles.push({ name: '', group: vpn.groups.length ? vpn.groups[0].name : '', host: '', port: '1194', proto: 'udp', ips: '', x509: '', auto: '' });
     vpnWrite();
     vpnRender('p:' + (vpn.profiles.length - 1) + ':nome');
   });
