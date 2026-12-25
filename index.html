@@ -84,6 +84,7 @@
     <button id="schedaTesto" role="tab" aria-selected="true">Testo</button>
     <button id="schedaFile" role="tab" aria-selected="false">File</button>
     <button id="schedaVpn" role="tab" aria-selected="false">VPN</button>
+    <button id="schedaParental" role="tab" aria-selected="false">Parental</button>
   </div>
 
   <section id="pannelloTesto">
@@ -141,6 +142,23 @@
       </table>
       <div class="riga"><button id="vpnNuovoAccount" class="secondario">Aggiungi account</button></div>
       <p id="vpnNotaAccount" class="nota"></p>
+    </div>
+  </section>
+
+  <section id="pannelloParental" hidden>
+    <p id="parentalVuoto" class="nota">Decifra prima il testo nella scheda Testo: il codice si aggiunge al testo decifrato.</p>
+    <div id="parentalModulo" hidden>
+      <p class="nota">Codice di 8 cifre per chi ha dimenticato il PIN. Nel testo va solo la sua impronta: il codice non si
+        salva da nessuna parte e non si può rileggere.</p>
+      <p id="parentalStato" class="nota" role="status"></p>
+      <label for="parentalCodice">Codice di sblocco</label>
+      <input id="parentalCodice" type="password" inputmode="numeric" maxlength="8" autocomplete="off" spellcheck="false">
+      <label for="parentalRipeti">Ripeti il codice</label>
+      <input id="parentalRipeti" type="password" inputmode="numeric" maxlength="8" autocomplete="off" spellcheck="false">
+      <div class="riga">
+        <button id="parentalImposta">Imposta codice</button>
+        <button id="parentalTogli" class="secondario">Togli codice</button>
+      </div>
     </div>
   </section>
 
@@ -384,9 +402,28 @@ const NC = (() => {
     };
   }
 
+  // Codice di sblocco del parental control (FASE8 §3.0 bis): nel testo va solo l'impronta con sale, mai il codice.
+  // Riga `parental.code=<sale>:<iterazioni>:<impronta>` in esadecimale, letta da SecretHash.parse nell'app.
+  const CODE_KEY = 'parental.code', CODE_ITERATIONS = 50000;
+  const CODE_LINE = /^[ \t]*parental\.code[ \t]*=/;
+  function isCode(s) { return /^[0-9]{8}$/.test(s); }
+  async function codeHash(code, salt = random(16), iterations = CODE_ITERATIONS) {
+    if (!isCode(code)) throw new NcError('codice');
+    const k = await subtle.importKey('raw', utf8.encode(code), 'PBKDF2', false, ['deriveBits']);
+    const h = new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, k, 256));
+    return bytesToHex(salt) + ':' + iterations + ':' + bytesToHex(h);
+  }
+  function hasCode(text) { return text.split('\n').some((l) => CODE_LINE.test(l)); }
+  // Riga sostituita, o aggiunta subito sotto v=; con value vuoto tolta. Il resto del testo non cambia.
+  function setCode(text, value) {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n').filter((l) => !CODE_LINE.test(l));
+    if (value) lines.splice(lines.findIndex((l) => ANY_V_LINE.test(l)) + 1, 0, CODE_KEY + '=' + value);
+    return lines.join('\n');
+  }
+
   return { SALT, ITERATIONS, PAD, CHUNK, NcError, normalizePhrase, deriveKey, deriveBits, importRawKey, encryptText,
     decryptText, looksEncrypted, readV, formatV, stampV, encryptFile, decryptFile, sha256Hex, bytesToHex, hexToBytes,
-    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession };
+    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession, isCode, codeHash, hasCode, setCode };
 })();
 // NC-CORE-END
 
@@ -1557,7 +1594,7 @@ const VPN = (() => {
     frase.type = t; ripeti.type = t;
   });
 
-  const TABS = { Testo: 'pannelloTesto', File: 'pannelloFile', Vpn: 'pannelloVpn' };
+  const TABS = { Testo: 'pannelloTesto', File: 'pannelloFile', Vpn: 'pannelloVpn', Parental: 'pannelloParental' };
   function showTab(name) {
     for (const [t, panel] of Object.entries(TABS)) {
       $('scheda' + t).setAttribute('aria-selected', String(t === name));
@@ -1566,8 +1603,35 @@ const VPN = (() => {
     document.querySelector('main').classList.toggle('largo', name === 'Vpn');
     say('');
     if (name === 'Vpn') vpnOpen();
+    parentalOpen(name === 'Parental');
   }
   for (const t of Object.keys(TABS)) $('scheda' + t).addEventListener('click', () => showTab(t));
+
+  // --- Parental control: codice di sblocco (FASE8 §3.0 bis) ---
+  function parentalOpen(shown) {
+    $('parentalCodice').value = ''; $('parentalRipeti').value = '';
+    if (!shown) return;
+    const ready = !NC.looksEncrypted(testo.value) && NC.readV(testo.value) != null;
+    $('parentalVuoto').hidden = ready;
+    $('parentalModulo').hidden = !ready;
+    if (!ready) return;
+    const has = NC.hasCode(testo.value);
+    $('parentalStato').textContent = has ? 'Codice impostato. Uno nuovo lo sostituisce.' : 'Nessun codice impostato.';
+    $('parentalTogli').hidden = !has;
+  }
+  $('parentalImposta').addEventListener('click', () => run(async () => {
+    const code = $('parentalCodice').value;
+    if (!NC.isCode(code)) throw new Error('Il codice è di 8 cifre.');
+    if (code !== $('parentalRipeti').value) throw new Error('I due codici non coincidono.');
+    testo.value = NC.setCode(testo.value, await NC.codeHash(code));
+    parentalOpen(true);
+    say('Codice impostato. Torna alla scheda Testo, premi Cifra e poi Copia.', 'ok');
+  }));
+  $('parentalTogli').addEventListener('click', () => run(async () => {
+    testo.value = NC.setCode(testo.value, '');
+    parentalOpen(true);
+    say('Codice tolto. Torna alla scheda Testo, premi Cifra e poi Copia.', 'ok');
+  }));
 
   // --- Testo ---
   $('incolla').addEventListener('click', () => run(async () => {
