@@ -421,9 +421,42 @@ const NC = (() => {
     return lines.join('\n');
   }
 
+  // Righe dei server 1–5 (1.0.3, FASE8 §10.3): più indirizzi separati da spazi, letti come RemoteConfig.addresses nell'app.
+  // Chiave di un indirizzo come ServerUrl.matchKey: host, porta (80 e 443 = assente), percorso; lo schema non conta.
+  const MAX_ADDRESSES = 5, API_FILES = ['player_api.php', 'get.php', 'xmltv.php', 'panel_api.php'];
+  function addressKey(word) {
+    let u;
+    try { u = new URL(word.includes('://') ? word : 'http://' + word); } catch (e) { return null; }
+    if (!/^https?:$/.test(u.protocol) || !u.hostname) return null;
+    const path = u.pathname.split('/').filter((s) => s);
+    if (path.length && API_FILES.includes(path[path.length - 1].toLowerCase())) path.pop();
+    return u.hostname + (u.port && u.port !== '80' && u.port !== '443' ? ':' + u.port : '') + '/' + path.join('/');
+  }
+  // Per ogni riga piena: numero del server, indirizzi scritti, usati e saltati (non validi, doppioni, oltre il quinto).
+  function serverRows(text) {
+    const rows = new Map();
+    for (const l of text.split(/\r\n?|\n/)) {
+      const m = /^\s*([1-5])\s*=(.*)$/.exec(l);
+      if (!m || rows.has(m[1])) continue;
+      const words = m[2].split(/\s+/).filter((w) => w);
+      const used = Math.min(MAX_ADDRESSES, new Set(words.map(addressKey).filter((k) => k)).size);
+      rows.set(m[1], { n: +m[1], written: words.length, used, skipped: words.length - used });
+    }
+    return [...rows.values()].filter((r) => r.written).sort((a, b) => a.n - b.n);
+  }
+  // Avviso senza valori; '' se ogni riga ha un solo indirizzo valido.
+  function serverNote(text) {
+    const rows = serverRows(text).filter((r) => r.used > 1 || r.skipped);
+    const out = rows.map((r) => 'Server ' + r.n + ': ' + r.used + (r.used === 1 ? ' indirizzo' : ' indirizzi')
+      + (r.skipped ? ', ' + r.skipped + (r.skipped === 1 ? ' saltato' : ' saltati') : '') + '.');
+    if (rows.some((r) => r.written > 1)) out.push('Tutti i dispositivi devono avere la 1.0.3.');
+    return out.join(' ');
+  }
+
   return { SALT, ITERATIONS, PAD, CHUNK, NcError, normalizePhrase, deriveKey, deriveBits, importRawKey, encryptText,
     decryptText, looksEncrypted, readV, formatV, stampV, encryptFile, decryptFile, sha256Hex, bytesToHex, hexToBytes,
-    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession, isCode, codeHash, hasCode, setCode };
+    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession, isCode, codeHash, hasCode, setCode, serverRows,
+    serverNote };
 })();
 // NC-CORE-END
 
@@ -1685,8 +1718,10 @@ const VPN = (() => {
     const cms = performance.now() - t0;
     baseV = stamped.v;
     testo.value = out;
+    const servers = NC.serverNote(stamped.text);
     say('Cifrato e ricontrollato.' + (ms ? ' Chiave ' + secs(ms) + ',' : '') + ' cifratura ' + secs(cms) + '.\nv = '
-      + NC.formatV(stamped.v) + ' (ora locale ' + localTime(stamped.v) + '), ' + out.length + ' caratteri.\nOra premi Copia.', 'ok');
+      + NC.formatV(stamped.v) + ' (ora locale ' + localTime(stamped.v) + '), ' + out.length + ' caratteri.'
+      + (servers ? '\n' + servers : '') + '\nOra premi Copia.', 'ok');
   }));
 
   $('copia').addEventListener('click', () => run(async () => {
